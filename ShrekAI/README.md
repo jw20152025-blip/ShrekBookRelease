@@ -1,70 +1,72 @@
-# ShrekAI — Qwen3 training system
+# ShrekAI — fast CPU-friendly training system
 
-This is the replacement training workspace for ShrekAI. It uses **Qwen/Qwen3-0.6B** as a fixed base model and trains portable **LoRA adapters** instead of changing the tokenizer or rebuilding a custom vocabulary.
+ShrekAI now uses **HuggingFaceTB/SmolLM2-135M-Instruct**, a much smaller instruction model chosen for practical local fine-tuning on modest Windows hardware. It trains portable LoRA adapters rather than changing the tokenizer or rebuilding a vocabulary.
 
 ## Hardware profile
 
-Defaults are conservative for the Windows Dell all-in-one with 32 GB system RAM and an NVIDIA MX570 with 2 GB VRAM:
+The default configuration is designed around a Windows PC with 32 GB RAM and an NVIDIA MX570 with 2 GB VRAM:
 
-- 4-bit base-model loading when CUDA + bitsandbytes are available
-- micro-batch 1, gradient accumulation 16 (effective batch 16)
-- 256-token sequence length to keep VRAM use controlled
-- gradient checkpointing, mixed precision, TF32 where supported
-- LoRA rank 8; only adapter weights are trained
-- automatic CPU fallback if 4-bit CUDA loading is unavailable
+- 135-million-parameter base model instead of the previous 600-million-parameter Qwen3 model
+- CPU-first training on GPUs with less than 4 GB VRAM
+- 128-token sequence length
+- micro-batch 1 with gradient accumulation 4
+- LoRA rank 4
+- 3,000 training records and 256 validation records in the initial fast run
+- The training subset is selected **before tokenization**, so the program does not tokenize the entire imported corpus before starting
 
-The MX570 has very limited VRAM. This setup is designed to attempt efficient adapter training, not full-model training. If the CUDA backend cannot fit, CPU fallback is compatible but will be substantially slower.
+This is a speed-focused starter configuration, not a promise of desktop-GPU training speed. CPU fine-tuning still takes time, but it is substantially lighter than the previous configuration.
 
-## One-command setup, import and training
+## One-command setup
 
-From the repository root in Windows PowerShell or Command Prompt:
+From the repository root:
 
 ```bat
 ShrekAI\install_import_train.bat
 ```
 
-The command creates a virtual environment, installs dependencies, downloads the base model and English datasets, prepares the local dataset, then starts LoRA training. The first run downloads several gigabytes depending on Hugging Face cache and dataset revisions. Keep the computer plugged in and allow the process to finish.
+This creates the virtual environment, installs dependencies, downloads SmolLM2, imports the English datasets and starts training.
 
-To only install and download/prepare data without training:
+To install and import without starting training:
 
 ```bat
 ShrekAI\install_import_train.bat --prepare-only
 ```
 
-To train again after adding or editing data in `ShrekAI\data\custom.jsonl`:
+To train again after adding examples to `ShrekAI\data\custom.jsonl`:
 
 ```bat
 ShrekAI\train.bat
 ```
 
-Custom JSONL accepts either:
-- `{"text":"A plain English training passage."}`
-- `{"messages":[{"role":"user","content":"Question"},{"role":"assistant","content":"Answer"}]}`
+The training script reuses the existing imported JSONL files instead of re-importing the full datasets on every run.
 
-Each line must be valid JSON. Keep the content you have permission to use.
+## Chat and export
+
+```bat
+ShrekAI\chat.bat
+ShrekAI\merge_adapter.bat
+```
+
+Chat loads the exact base model revision recorded with the adapter. Merge exports a standalone model.
 
 ## Dataset sources
 
-The importer fetches:
-- WikiText-103 (English Wikipedia-derived text; review the dataset release's CC BY-SA terms before redistribution)
-- OpenAssistant OASST1 (English instruction conversations; Apache-2.0)
+The importer uses English WikiText-103 and English-filtered OpenAssistant OASST1 conversations, plus optional custom JSONL examples. The full imported datasets stay local and are not committed to Git. The fast training slice is selected from those local files.
 
-It filters OASST1 to English and excludes deleted / unsuitable records. Dataset versions and source metadata are recorded in `data/manifest.json`. The complete corpora are downloaded locally; they are not committed to Git. To keep the first run practical on the 2 GB GPU, training defaults to a shuffled 250,000-record slice and up to 8,000 validation records. Raise `max_train_records` in `config.json` to train on more of the imported corpus.
+Custom JSONL accepts either:
 
-## Portable weights and data changes
+- `{"text":"A plain English training passage."}`
+- `{"messages":[{"role":"user","content":"Question"},{"role":"assistant","content":"Answer"}]}`
 
-The tokenizer and base model are pinned to the same model identifier and revision in every run. Do **not** train a new tokenizer or change token IDs. That is what keeps adapter weights compatible.
+Each line must be valid JSON.
 
-- Checkpoints are LoRA adapter weights plus a metadata file.
-- A changed or expanded dataset only requires rerunning the importer/trainer; it does not require translating token IDs.
-- The metadata records the resolved base-model commit, tokenizer, sequence length, LoRA configuration and dataset SHA-256 fingerprint. Chat and merge use that same recorded base revision.
-- An adapter is portable to another machine only when that machine uses the same base-model architecture/revision and tokenizer.
-- Changing to a different base model or tokenizer is not a safe weight conversion; it requires a new adapter or a deliberate migration.
+## Weight compatibility
 
-## English quality
-
-The data pipeline is English-focused and filters the conversational corpus to English. WikiText-103 is English. No training run can guarantee that a model knows **100% of English** or never makes mistakes. Use the held-out validation split and add carefully reviewed examples for gaps.
+- Dataset changes do not require token-ID translation; re-import and train an adapter.
+- The adapter metadata records the exact base model revision, tokenizer and dataset fingerprint.
+- An adapter requires the same base model architecture/revision and tokenizer.
+- Moving from the old Qwen3 base to SmolLM2 is a model change, not a direct weight translation. The old Qwen3 adapter is not compatible with SmolLM2; train a fresh SmolLM2 adapter.
 
 ## Important
 
-This workspace does not silently claim that ShrekBook's hosted chat endpoint is now running this local model. The training system creates a local Qwen3 base download and LoRA adapter under `ShrekAI\models` and `ShrekAI\outputs`. Connecting the trained adapter to the live ShrekBook service is a separate deployment step.
+This creates a local model and adapter. It does not automatically connect the new model to the hosted ShrekBook chat service; deployment integration is separate.
