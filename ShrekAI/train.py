@@ -213,32 +213,57 @@ def main():
         f"{len(tokenized['validation']):,} validation records."
     )
 
-    args = TrainingArguments(
-        output_dir=str(OUTPUT_DIR),
-        num_train_epochs=float(CONFIG["epochs"]),
-        per_device_train_batch_size=int(CONFIG["micro_batch_size"]),
-        per_device_eval_batch_size=1,
-        gradient_accumulation_steps=int(CONFIG["gradient_accumulation_steps"]),
-        learning_rate=float(CONFIG["learning_rate"]),
-        warmup_ratio=float(CONFIG["warmup_ratio"]),
-        weight_decay=float(CONFIG["weight_decay"]),
-        logging_steps=int(CONFIG["logging_steps"]),
-        save_steps=int(CONFIG["save_steps"]),
-        eval_steps=int(CONFIG["eval_steps"]),
-        eval_strategy="steps",
-        save_strategy="steps",
-        save_total_limit=3,
-        fp16=cuda_training,
-        bf16=False,
-        gradient_checkpointing=True,
-        optim="adamw_torch",
-        lr_scheduler_type="cosine",
-        report_to="none",
-        dataloader_num_workers=0,
-        group_by_length=True,
-        remove_unused_columns=False,
-        seed=int(CONFIG["seed"]),
-    )
+    # Build arguments against the installed Transformers version. Some packaged
+    # builds omit warmup_ratio; in that case calculate the equivalent warmup_steps.
+    import inspect
+    import math
+
+    training_kwargs = {
+        "output_dir": str(OUTPUT_DIR),
+        "num_train_epochs": float(CONFIG["epochs"]),
+        "per_device_train_batch_size": int(CONFIG["micro_batch_size"]),
+        "per_device_eval_batch_size": 1,
+        "gradient_accumulation_steps": int(CONFIG["gradient_accumulation_steps"]),
+        "learning_rate": float(CONFIG["learning_rate"]),
+        "warmup_ratio": float(CONFIG["warmup_ratio"]),
+        "weight_decay": float(CONFIG["weight_decay"]),
+        "logging_steps": int(CONFIG["logging_steps"]),
+        "save_steps": int(CONFIG["save_steps"]),
+        "eval_steps": int(CONFIG["eval_steps"]),
+        "eval_strategy": "steps",
+        "save_strategy": "steps",
+        "save_total_limit": 3,
+        "fp16": cuda_training,
+        "bf16": False,
+        "gradient_checkpointing": True,
+        "optim": "adamw_torch",
+        "lr_scheduler_type": "cosine",
+        "report_to": "none",
+        "dataloader_num_workers": 0,
+        "group_by_length": True,
+        "remove_unused_columns": False,
+        "seed": int(CONFIG["seed"]),
+    }
+    supported = inspect.signature(TrainingArguments.__init__).parameters
+    if "warmup_ratio" not in supported:
+        warmup_ratio = training_kwargs.pop("warmup_ratio")
+        effective_batch = (
+            int(CONFIG["micro_batch_size"])
+            * int(CONFIG["gradient_accumulation_steps"])
+        )
+        estimated_steps = math.ceil(
+            len(tokenized["train"])
+            / max(1, effective_batch)
+            * float(CONFIG["epochs"])
+        )
+        training_kwargs["warmup_steps"] = int(estimated_steps * warmup_ratio)
+    if "eval_strategy" not in supported and "evaluation_strategy" in supported:
+        training_kwargs["evaluation_strategy"] = training_kwargs.pop("eval_strategy")
+    training_kwargs = {
+        key: value for key, value in training_kwargs.items()
+        if key in supported
+    }
+    args = TrainingArguments(**training_kwargs)
     collator = DataCollatorForLanguageModeling(
         tokenizer=tokenizer,
         mlm=False,
@@ -258,7 +283,7 @@ def main():
     resolved_revision = (
         getattr(model.config, "_commit_hash", None)
         or tokenizer.init_kwargs.get("_commit_hash")
-        or requested_revision
+        or (MODEL_DIR / "resolved_revision.txt").read_text(encoding="utf-8").strip()
     )
     metadata = {
         "base_model": BASE_MODEL,
