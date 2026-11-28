@@ -16,6 +16,7 @@ VALID_OUT = DATA_DIR / "validation.jsonl"
 MANIFEST = DATA_DIR / "manifest.json"
 CUSTOM = DATA_DIR / "custom.jsonl"
 SEED = 42
+BASE_MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
 
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -37,59 +38,42 @@ def add_record(rows: list[dict[str, Any]], text: str, source: str) -> None:
 
 
 def main() -> None:
-    print("[ShrekAI] Downloading English WikiText-103...")
-    wiki = load_dataset(
-        "Salesforce/wikitext",
-        "wikitext-103-raw-v1",
-    )
-
+    print("[ShrekAI] Loading cached English WikiText-103...")
+    wiki = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1")
     train_rows: list[dict[str, Any]] = []
     valid_rows: list[dict[str, Any]] = []
 
-    for split_name, destination in (
-        ("train", train_rows),
-        ("validation", valid_rows),
-    ):
-        if split_name not in wiki:
-            continue
-        for item in wiki[split_name]:
-            add_record(destination, item.get("text", ""), "wikitext-103")
+    for split_name, destination in (("train", train_rows), ("validation", valid_rows)):
+        if split_name in wiki:
+            for item in wiki[split_name]:
+                add_record(destination, item.get("text", ""), "wikitext-103")
 
-    print("[ShrekAI] Downloading OpenAssistant OASST1...")
+    print("[ShrekAI] Loading cached OpenAssistant OASST1...")
     oasst = load_dataset("OpenAssistant/oasst1", split="train")
-    by_id: dict[str, dict[str, Any]] = {}
+    by_id = {r.get("message_id"): r for r in oasst if r.get("message_id")}
+    conversations = []
     for row in oasst:
-        message_id = row.get("message_id")
-        if message_id:
-            by_id[message_id] = row
-
-    conversation_rows: list[dict[str, Any]] = []
-    for row in oasst:
-        if row.get("lang") != "en" or row.get("deleted", False):
-            continue
-        if row.get("role") != "assistant":
+        if row.get("lang") != "en" or row.get("deleted", False) or row.get("role") != "assistant":
             continue
         parent = by_id.get(row.get("parent_id"))
         if not parent or parent.get("role") not in ("prompter", "user"):
             continue
-        question = clean_text(parent.get("text", ""))
-        answer = clean_text(row.get("text", ""))
-        if len(question) < 5 or len(answer) < 10:
-            continue
-        conversation_rows.append({
-            "messages": [
-                {"role": "user", "content": question},
-                {"role": "assistant", "content": answer},
-            ],
-            "source": "oasst1",
-            "language": "en",
-        })
+        question, answer = clean_text(parent.get("text", "")), clean_text(row.get("text", ""))
+        if len(question) >= 5 and len(answer) >= 10:
+            conversations.append({
+                "messages": [
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ],
+                "source": "oasst1",
+                "language": "en",
+            })
 
     rng = random.Random(SEED)
-    rng.shuffle(conversation_rows)
-    cut = max(1, int(len(conversation_rows) * 0.98))
-    train_rows.extend(conversation_rows[:cut])
-    valid_rows.extend(conversation_rows[cut:])
+    rng.shuffle(conversations)
+    cut = max(1, int(len(conversations) * 0.98))
+    train_rows.extend(conversations[:cut])
+    valid_rows.extend(conversations[cut:])
 
     if CUSTOM.exists():
         print("[ShrekAI] Importing custom.jsonl...")
@@ -97,18 +81,9 @@ def main() -> None:
             for line_number, line in enumerate(handle, 1):
                 if not line.strip():
                     continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(
-                        f"Invalid JSON in custom.jsonl line {line_number}: {exc}"
-                    ) from exc
+                item = json.loads(line)
                 if isinstance(item.get("messages"), list):
-                    train_rows.append({
-                        "messages": item["messages"],
-                        "source": "custom",
-                        "language": "en",
-                    })
+                    train_rows.append({"messages": item["messages"], "source": "custom", "language": "en"})
                 elif isinstance(item.get("text"), str):
                     add_record(train_rows, item["text"], "custom")
 
@@ -116,7 +91,6 @@ def main() -> None:
     rng.shuffle(valid_rows)
     write_jsonl(TRAIN_OUT, train_rows)
     write_jsonl(VALID_OUT, valid_rows)
-
     digest = hashlib.sha256()
     for path in (TRAIN_OUT, VALID_OUT):
         with path.open("rb") as handle:
@@ -124,8 +98,8 @@ def main() -> None:
                 digest.update(chunk)
 
     manifest = {
-        "base_model": "Qwen/Qwen3-0.6B",
-        "tokenizer": "Qwen/Qwen3-0.6B",
+        "base_model": BASE_MODEL,
+        "tokenizer": BASE_MODEL,
         "tokenizer_is_fixed": True,
         "sources": {
             "wikitext": "Salesforce/wikitext:wikitext-103-raw-v1",
@@ -137,10 +111,7 @@ def main() -> None:
         "dataset_sha256": digest.hexdigest(),
         "note": "English-filtered dataset; this does not guarantee complete English mastery.",
     }
-    MANIFEST.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[ShrekAI] Training records: {len(train_rows):,}")
     print(f"[ShrekAI] Validation records: {len(valid_rows):,}")
     print(f"[ShrekAI] Dataset SHA-256: {manifest['dataset_sha256']}")
