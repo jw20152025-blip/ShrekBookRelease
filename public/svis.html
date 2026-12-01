@@ -2005,12 +2005,14 @@ function renderShop() {
                 <button
                     class="buy-button"
                     data-item-id="${databaseId}"
-                    ${owned ? "disabled" : ""}>
+                    ${owned || item.active === false ? "disabled" : ""}>
 
                     ${
                         owned
                             ? "✅ Owned"
-                            : "Buy"
+                            : item.active === false
+                                ? "Sold"
+                                : "Buy"
                     }
 
                 </button>
@@ -2049,7 +2051,7 @@ function renderShop() {
                 );
 
 
-            if (!owned) {
+            if (!owned && item.active !== false) {
 
                 button.addEventListener(
                     "click",
