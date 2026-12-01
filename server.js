@@ -35,7 +35,7 @@ const hf = new InferenceClient(
 const app = express();
 
 
-app.use(express.json());
+app.use(express.json({ limit: "28mb" }));
 app.use(express.urlencoded({ extended: true }));
 const PORT =
     process.env.PORT || 3000;
@@ -6233,6 +6233,27 @@ app.post(
 
             }
 
+            let avatarDocument;
+
+            try {
+                avatarDocument = JSON.parse(fileBuffer.toString("utf8"));
+            } catch {
+                return res.status(400).json({
+                    error: "The .sb file is not valid ShrekBook avatar data."
+                });
+            }
+
+            if (
+                avatarDocument?.format !== "ShrekBook" ||
+                avatarDocument?.file_type !== "sb" ||
+                typeof avatarDocument?.image !== "string" ||
+                !avatarDocument.image.startsWith("data:image/")
+            ) {
+                return res.status(400).json({
+                    error: "The .sb file must contain a valid ShrekBook avatar image."
+                });
+            }
+
 
 
 
@@ -6579,261 +6600,44 @@ app.post(
 app.post(
     "/api/shop/buy",
     async (req, res) => {
-
         try {
-
-
-
-
-
-            if (
-                !req.session ||
-                !req.session.user ||
-                !req.session.user.id
-            ) {
-
-                return res.status(401).json({
-                    error:
-                        "You must be logged in."
-                });
-
+            const userId = req.session?.user?.id;
+            if (!userId) {
+                return res.status(401).json({ error: "You must be logged in." });
             }
 
-
-            const userId =
-                req.session.user.id;
-
-
-
-
-
-
-            const itemId =
-                req.body &&
-                req.body.item_id;
-
-
-            if (
-                itemId === undefined ||
-                itemId === null ||
-                itemId === ""
-            ) {
-
-                return res.status(400).json({
-                    error:
-                        "A valid item ID is required."
-                });
-
+            const itemId = Number(req.body?.item_id);
+            if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+                return res.status(400).json({ error: "Invalid item ID." });
             }
 
-
-            const numericItemId =
-                Number(itemId);
-
-
-            if (
-                !Number.isInteger(numericItemId) ||
-                numericItemId <= 0
-            ) {
-
-                return res.status(400).json({
-                    error:
-                        "Invalid item ID."
-                });
-
-            }
-
-
-
-
-
-
-            const {
-                data,
-                error
-            } =
-                await supabase.rpc(
-                    "buy_shop_item",
-                    {
-                        p_user_id:
-                            userId,
-
-                        p_item_id:
-                            numericItemId
-                    }
-                );
-
-
-
-
-
+            // Backwards-compatible alias: all purchases use the same
+            // atomic marketplace transaction and sales-history recording.
+            const { data, error } = await supabase.rpc("purchase_shop_item", {
+                p_buyer_id: userId,
+                p_item_id: itemId
+            });
 
             if (error) {
-
-                console.error(
-                    "SHOP PURCHASE ERROR:",
-                    error
-                );
-
-
-                const message =
-                    error.message ||
-                    "Purchase failed.";
-
-
-
-
-                if (
-                    message.toLowerCase()
-                        .includes(
-                            "not enough"
-                        )
-                ) {
-
-                    return res.status(400).json({
-                        error:
-                            "You don't have enough ShrekCoins."
-                    });
-
-                }
-
-
-
-
-                if (
-                    message.toLowerCase()
-                        .includes(
-                            "already own"
-                        )
-                ) {
-
-                    return res.status(400).json({
-                        error:
-                            "You already own this item."
-                    });
-
-                }
-
-
-
-
-                if (
-                    message.toLowerCase()
-                        .includes(
-                            "not found"
-                        ) ||
-                    message.toLowerCase()
-                        .includes(
-                            "unavailable"
-                        )
-                ) {
-
-                    return res.status(404).json({
-                        error:
-                            "That item is unavailable."
-                    });
-
-                }
-
-
-                return res.status(500).json({
-                    error:
-                        "Purchase failed."
-                });
-
+                console.error("SHOP BUY ERROR:", error);
+                return res.status(400).json({ error: error.message || "Purchase failed." });
             }
 
-
-
-
-
-
-            const {
-                data: profile,
-                error: profileError
-            } =
-                await supabase
-                    .from("profiles")
-                    .select("shrekcoins")
-                    .eq(
-                        "id",
-                        userId
-                    )
-                    .single();
-
-
-            if (profileError) {
-
-                console.error(
-                    "COIN BALANCE ERROR:",
-                    profileError
-                );
-
-            }
-
-
-
-
-
-
+            const result = Array.isArray(data) ? data[0] : data;
             return res.json({
-
-                success:
-                    true,
-
-                purchase:
-                    data,
-
-                shrekcoins:
-                    profile
-                        ? profile.shrekcoins
-                        : null
-
+                success: true,
+                item_price: Number(result?.item_price || 0),
+                tax_amount: Number(result?.tax_amount || 0),
+                seller_amount: Number(result?.seller_amount || 0),
+                buyer_shrekcoins: Number(result?.buyer_shrekcoins || 0),
+                seller_id: result?.seller_id || null
             });
-
-
         } catch (error) {
-
-            console.error(
-                "SHOP BUY ERROR:",
-                error
-            );
-
-
-            return res.status(500).json({
-                error:
-                    "Server error."
-            });
-
+            console.error("SHOP BUY SERVER ERROR:", error);
+            return res.status(500).json({ error: "Internal server error." });
         }
-
     }
 );
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 app.post(
@@ -7613,6 +7417,7 @@ app.get("/api/shop/items", async (req, res) => {
         } = await supabase
             .from("shop_items")
             .select("*")
+            .eq("active", true)
             .order("id", {
                 ascending: true
             });
@@ -8214,412 +8019,43 @@ app.post(
 app.get(
     "/api/shop/my-items",
     async (req, res) => {
-
         try {
-
-            if (
-                !req.session ||
-                !req.session.user
-            ) {
-
-                return res.status(401).json({
-                    error:
-                        "You must be logged in."
-                });
-
+            const userId = req.session?.user?.id;
+            if (!userId) {
+                return res.status(401).json({ error: "You must be logged in." });
             }
 
-
-            const userId =
-                req.session.user.id;
-
-
-            const {
-                data,
-                error
-            } =
-                await supabase
-                    .from("user_items")
-                    .select(`
+            const { data, error } = await supabase
+                .from("user_shop_items")
+                .select(`
+                    purchased_at,
+                    equipped,
+                    item:shop_items (
                         id,
-                        purchased_at,
-                        item:shop_items (
-                            id,
-                            name,
-                            description,
-                            item_type,
-                            price,
-                            item_value
-                        )
-                    `)
-                    .eq(
-                        "user_id",
-                        userId
+                        name,
+                        description,
+                        item_type,
+                        price,
+                        item_value,
+                        icon
                     )
-                    .order(
-                        "purchased_at",
-                        {
-                            ascending: false
-                        }
-                    );
-
+                `)
+                .eq("user_id", userId)
+                .order("purchased_at", { ascending: false });
 
             if (error) {
-
-                console.error(
-                    "MY ITEMS ERROR:",
-                    error
-                );
-
-                return res.status(500).json({
-                    error:
-                        "Failed to load your items."
-                });
-
+                console.error("MY ITEMS ERROR:", error);
+                return res.status(500).json({ error: "Failed to load your items." });
             }
 
-
-            return res.json({
-                items:
-                    data || []
-            });
-
-
+            return res.json({ items: data || [] });
         } catch (error) {
-
-            console.error(
-                "MY ITEMS ERROR:",
-                error
-            );
-
-            return res.status(500).json({
-                error:
-                    "Server error."
-            });
-
+            console.error("MY ITEMS ERROR:", error);
+            return res.status(500).json({ error: "Server error." });
         }
-
     }
 );
 
-
-
-
-
-
-
-
-async function addReaction(
-    req,
-    res,
-    type
-) {
-
-    try {
-
-
-
-
-
-        if (!req.session.user) {
-
-            return res.status(401).json({
-                error:
-                    "You must be logged in."
-            });
-
-        }
-
-
-        const fromUserId =
-            req.session.user.id;
-
-        const toUserId =
-            req.params.id;
-
-
-
-
-
-
-        if (
-            fromUserId ===
-            toUserId
-        ) {
-
-            return res.status(400).json({
-                error:
-                    "You cannot react to yourself."
-            });
-
-        }
-
-
-
-
-
-
-        const validTypes = [
-            "gyatt",
-            "cat",
-            "ogred"
-        ];
-
-
-        if (
-            !validTypes.includes(type)
-        ) {
-
-            return res.status(400).json({
-                error:
-                    "Invalid reaction type."
-            });
-
-        }
-
-
-
-
-
-
-        const {
-            data: targetUser,
-            error: targetError
-        } = await supabase
-            .from("profiles")
-            .select(
-                "id, shrekcoins"
-            )
-            .eq(
-                "id",
-                toUserId
-            )
-            .maybeSingle();
-
-
-        if (targetError) {
-
-            console.error(
-                "TARGET USER ERROR:",
-                targetError
-            );
-
-            return res.status(500).json({
-                error:
-                    targetError.message
-            });
-
-        }
-
-
-        if (!targetUser) {
-
-            return res.status(404).json({
-                error:
-                    "User not found."
-            });
-
-        }
-
-
-
-
-
-
-        const {
-            error: insertError
-        } = await supabase
-            .from("reactions")
-            .insert({
-
-                from_user_id:
-                    fromUserId,
-
-                to_user_id:
-                    toUserId,
-
-                type
-
-            });
-
-
-
-
-
-
-        if (insertError) {
-
-            if (
-                insertError.code ===
-                "23505"
-            ) {
-
-                const names = {
-
-                    gyatt:
-                        "Gyatt",
-
-                    cat:
-                        "Cat",
-
-                    ogred:
-                        "Ogred"
-
-                };
-
-
-                return res.status(400).json({
-
-                    error:
-                        `You already gave this person a ${names[type]}.`
-
-                });
-
-            }
-
-
-            console.error(
-                "REACTION INSERT ERROR:",
-                insertError
-            );
-
-
-            return res.status(500).json({
-                error:
-                    insertError.message
-            });
-
-        }
-
-
-
-
-
-
-
-        // Notify the recipient after the reaction has been successfully recorded.
-        void (async () => {
-            const { data: sender } = await supabase
-                .from("profiles")
-                .select("username, display_name")
-                .eq("id", fromUserId)
-                .maybeSingle();
-
-            const senderName = sender?.display_name || sender?.username || "Someone";
-            const reactionName = type === "gyatt" ? "Gyatt" : type === "cat" ? "Cat" : "Ogred";
-            await enqueueEmail(supabase, {
-                userId: toUserId,
-                type: "social",
-                subject: senderName + " gave you a " + reactionName,
-                text: senderName + " gave you a " + reactionName + " on ShrekBook.\\n\\nVisit https://shrekbook.bbroot.com to see your profile.",
-                html: "<h2>You received a " + reactionName + "!</h2><p><strong>" + escapeEmailHtml(senderName) +
-                    "</strong> gave you a " + reactionName + " on ShrekBook.</p>" +
-                    '<p><a href="https://shrekbook.bbroot.com">View your profile</a></p>'
-            });
-        })().catch(error => console.error("REACTION EMAIL ERROR:", error));
-
-        const {
-            error: coinError
-        } = await supabase.rpc(
-            "increment_shrekcoins",
-            {
-                user_id:
-                    toUserId,
-
-                amount:
-                    1
-            }
-        );
-
-
-        if (coinError) {
-
-            console.error(
-                "SHREKCOIN REWARD ERROR:",
-                coinError
-            );
-
-
-
-
-
-
-
-        }
-
-
-
-
-
-
-        const {
-            count,
-            error: countError
-        } = await supabase
-            .from("reactions")
-            .select(
-                "*",
-                {
-                    count:
-                        "exact",
-                    head:
-                        true
-                }
-            )
-            .eq(
-                "to_user_id",
-                toUserId
-            )
-            .eq(
-                "type",
-                type
-            );
-
-
-        if (countError) {
-
-            return res.status(500).json({
-                error:
-                    countError.message
-            });
-
-        }
-
-
-
-
-
-
-        res.json({
-
-            success:
-                true,
-
-            [type]:
-                count || 0,
-
-            shrekcoinEarned:
-                1
-
-        });
-
-
-    } catch (error) {
-
-        console.error(
-            `${type.toUpperCase()} ERROR:`,
-            error
-        );
-
-
-        res.status(500).json({
-            error:
-                "Server error."
-        });
-
-    }
-
-}
 app.post(
     "/api/users/:id/gyatt",
     async (req, res) => {
