@@ -7517,24 +7517,8 @@ app.get("/api/shop/preview/:id", async (req, res) => {
             return res.status(404).json({ error: "Avatar preview not found." });
         }
 
-        if (!item.active) {
-            const userId = req.session?.user?.id;
-            if (!userId) {
-                return res.status(404).json({ error: "Avatar preview not found." });
-            }
-
-            const { data: ownership, error: ownershipError } = await supabase
-                .from("user_shop_items")
-                .select("item_id")
-                .eq("user_id", userId)
-                .eq("item_id", itemId)
-                .maybeSingle();
-
-            if (ownershipError) throw ownershipError;
-            if (!ownership) {
-                return res.status(404).json({ error: "Avatar preview not found." });
-            }
-        }
+        // Marketplace previews remain visible after an item sells.
+        // The purchase endpoint independently rejects inactive listings.
 
         const avatar = parseShopAvatar(await readShopAvatarBuffer(item.item_value));
         res.set("Cache-Control", item.active ? "public, max-age=300" : "private, no-store");
@@ -7557,7 +7541,6 @@ app.get("/api/shop/items", async (req, res) => {
         } = await supabase
             .from("shop_items")
             .select("*")
-            .eq("active", true)
             .order("id", {
                 ascending: true
             });
