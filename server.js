@@ -550,7 +550,7 @@ const DEFAULT_AVATAR =
 app.set("trust proxy", 1);
 
 app.use(express.json({
-    limit: "10mb"
+    limit: "28mb"
 }));
 
 app.use(express.urlencoded({
