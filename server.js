@@ -6298,7 +6298,7 @@ app.post(
                 error: uploadError
             } =
                 await supabase.storage
-                    .from("avatars")
+                    .from("shop-files")
                     .upload(
                         storagePath,
                         fileBuffer,
@@ -6331,34 +6331,8 @@ app.post(
 
 
 
-            const {
-                data: publicData
-            } =
-                supabase.storage
-                    .from("avatars")
-                    .getPublicUrl(
-                        storagePath
-                    );
-
-
-            const fileUrl =
-                publicData?.publicUrl;
-
-
-            if (!fileUrl) {
-
-                await supabase.storage
-                    .from("avatars")
-                    .remove([
-                        storagePath
-                    ]);
-
-                return res.status(500).json({
-                    error:
-                        "Could not create the file URL."
-                });
-
-            }
+            // Store only the private bucket path in the database.
+            const fileUrl = storagePath;
 
 
 
@@ -6412,7 +6386,7 @@ app.post(
 
 
                 await supabase.storage
-                    .from("avatars")
+                    .from("shop-files")
                     .remove([
                         storagePath
                     ]);
@@ -6475,7 +6449,7 @@ app.post(
 
 
                 await supabase.storage
-                    .from("avatars")
+                    .from("shop-files")
                     .remove([
                         storagePath
                     ]);
@@ -6541,7 +6515,7 @@ app.post(
 
 
                 await supabase.storage
-                    .from("avatars")
+                    .from("shop-files")
                     .remove([
                         storagePath
                     ]);
@@ -7409,6 +7383,172 @@ app.post(
 
 
 
+async function readShopAvatarBuffer(itemValue) {
+    if (typeof itemValue !== "string" || !itemValue) {
+        throw new Error("Avatar file path is missing.");
+    }
+
+    // Support old public URLs while the one-time migration runs.
+    if (/^https?:\\/\\//i.test(itemValue)) {
+        const response = await fetch(itemValue);
+        if (!response.ok) {
+            throw new Error("Could not retrieve the legacy avatar file.");
+        }
+        return Buffer.from(await response.arrayBuffer());
+    }
+
+    const { data, error } = await supabase.storage
+        .from("shop-files")
+        .download(itemValue);
+
+    if (error || !data) {
+        throw error || new Error("Avatar file not found.");
+    }
+
+    return Buffer.from(await data.arrayBuffer());
+}
+
+function parseShopAvatar(buffer) {
+    let avatar;
+    try {
+        avatar = JSON.parse(buffer.toString("utf8"));
+    } catch {
+        throw new Error("The stored .sb file is not valid JSON.");
+    }
+
+    if (
+        avatar?.format !== "ShrekBook" ||
+        avatar?.file_type !== "sb" ||
+        typeof avatar?.image !== "string" ||
+        !avatar.image.startsWith("data:image/")
+    ) {
+        throw new Error("The stored .sb file is not a valid ShrekBook avatar.");
+    }
+
+    return avatar;
+}
+
+async function migrateLegacyShopAvatarFiles() {
+    const { data: legacyItems, error } = await supabase
+        .from("shop_items")
+        .select("id, item_value")
+        .eq("item_type", "avatar")
+        .like("item_value", "%/storage/v1/object/public/avatars/%");
+
+    if (error) {
+        throw error;
+    }
+
+    for (const item of legacyItems || []) {
+        let oldPath;
+        try {
+            const url = new URL(item.item_value);
+            const marker = "/storage/v1/object/public/avatars/";
+            const markerIndex = url.pathname.indexOf(marker);
+            if (markerIndex < 0) continue;
+            oldPath = decodeURIComponent(url.pathname.slice(markerIndex + marker.length));
+        } catch {
+            continue;
+        }
+
+        const { data: oldFile, error: downloadError } = await supabase.storage
+            .from("avatars")
+            .download(oldPath);
+
+        if (downloadError || !oldFile) {
+            console.error("LEGACY SHOP FILE DOWNLOAD FAILED:", item.id, downloadError);
+            continue;
+        }
+
+        const buffer = Buffer.from(await oldFile.arrayBuffer());
+        const newPath = `items/${item.id}.sb`;
+
+        const { error: uploadError } = await supabase.storage
+            .from("shop-files")
+            .upload(newPath, buffer, {
+                contentType: "application/octet-stream",
+                upsert: true
+            });
+
+        if (uploadError) {
+            console.error("LEGACY SHOP FILE MIGRATION UPLOAD FAILED:", item.id, uploadError);
+            continue;
+        }
+
+        const { error: updateError } = await supabase
+            .from("shop_items")
+            .update({ item_value: newPath })
+            .eq("id", item.id)
+            .eq("item_value", item.item_value);
+
+        if (updateError) {
+            console.error("LEGACY SHOP FILE DATABASE UPDATE FAILED:", item.id, updateError);
+            await supabase.storage.from("shop-files").remove([newPath]);
+            continue;
+        }
+
+        const { error: removeError } = await supabase.storage
+            .from("avatars")
+            .remove([oldPath]);
+
+        if (removeError) {
+            console.error("LEGACY PUBLIC SHOP FILE CLEANUP FAILED:", item.id, removeError);
+        } else {
+            console.log("Migrated legacy shop avatar to private storage:", item.id);
+        }
+    }
+}
+
+app.get("/api/shop/preview/:id", async (req, res) => {
+    try {
+        const itemId = Number(req.params.id);
+        if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+            return res.status(400).json({ error: "Invalid item ID." });
+        }
+
+        const { data: item, error } = await supabase
+            .from("shop_items")
+            .select("id, item_type, item_value, active")
+            .eq("id", itemId)
+            .maybeSingle();
+
+        if (error) throw error;
+        if (!item || item.item_type !== "avatar") {
+            return res.status(404).json({ error: "Avatar preview not found." });
+        }
+
+        if (!item.active) {
+            const userId = req.session?.user?.id;
+            if (!userId) {
+                return res.status(404).json({ error: "Avatar preview not found." });
+            }
+
+            const { data: ownership, error: ownershipError } = await supabase
+                .from("user_shop_items")
+                .select("item_id")
+                .eq("user_id", userId)
+                .eq("item_id", itemId)
+                .maybeSingle();
+
+            if (ownershipError) throw ownershipError;
+            if (!ownership) {
+                return res.status(404).json({ error: "Avatar preview not found." });
+            }
+        }
+
+        const avatar = parseShopAvatar(await readShopAvatarBuffer(item.item_value));
+        res.set("Cache-Control", "public, max-age=300");
+        return res.json({
+            format: "ShrekBook",
+            file_type: "sb",
+            image: avatar.image
+        });
+    } catch (error) {
+        console.error("SHOP AVATAR PREVIEW ERROR:", error);
+        return res.status(500).json({ error: "Could not load avatar preview." });
+    }
+});
+
 app.get("/api/shop/items", async (req, res) => {
     try {
         const {
@@ -7459,7 +7599,9 @@ app.get("/api/shop/items", async (req, res) => {
 
         const formattedItems = (items || []).map(item => ({
             ...item,
-
+            item_value: item.item_type === "avatar"
+                ? `/api/shop/preview/${item.id}`
+                : item.item_value,
             owned:
                 currentUserId !== null &&
                 ownedItemIds.has(item.id)
@@ -11495,38 +11637,7 @@ app.get(
 
 
 
-            const avatarResponse =
-                await fetch(
-                    item.item_value
-                );
-
-
-            if (
-                !avatarResponse.ok
-            ) {
-
-                console.error(
-                    "AVATAR STORAGE ERROR:",
-                    avatarResponse.status,
-                    avatarResponse.statusText
-                );
-
-                return res.status(500).json({
-                    error:
-                        "Could not retrieve avatar file."
-                });
-
-            }
-
-
-            const arrayBuffer =
-                await avatarResponse.arrayBuffer();
-
-
-            const buffer =
-                Buffer.from(
-                    arrayBuffer
-                );
+            const buffer = await readShopAvatarBuffer(item.item_value);
 
 
 
@@ -14009,6 +14120,10 @@ app.post(
         });
     }
 );
+
+migrateLegacyShopAvatarFiles().catch(error => {
+    console.error("LEGACY SHOP AVATAR MIGRATION ERROR:", error);
+});
 
 app.listen(PORT, "0.0.0.0", () => {
 
