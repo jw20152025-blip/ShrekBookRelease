@@ -7389,7 +7389,7 @@ async function readShopAvatarBuffer(itemValue) {
     }
 
     // Support old public URLs while the one-time migration runs.
-    if (/^https?:\\/\\//i.test(itemValue)) {
+    if (/^https?:\/\//i.test(itemValue)) {
         const response = await fetch(itemValue);
         if (!response.ok) {
             throw new Error("Could not retrieve the legacy avatar file.");
@@ -7537,7 +7537,7 @@ app.get("/api/shop/preview/:id", async (req, res) => {
         }
 
         const avatar = parseShopAvatar(await readShopAvatarBuffer(item.item_value));
-        res.set("Cache-Control", "public, max-age=300");
+        res.set("Cache-Control", item.active ? "public, max-age=300" : "private, no-store");
         return res.json({
             format: "ShrekBook",
             file_type: "sb",
