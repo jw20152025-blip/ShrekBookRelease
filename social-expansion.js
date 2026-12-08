@@ -222,7 +222,7 @@ module.exports = function registerSocialExpansion(app, supabase) {
     catch(e){fail(res,e,"Could not create Collection.");}
   });
   app.post("/api/social/collections/:id/items", signedIn, async(req,res)=>{
-    const postId=Number(req.body?.post_id); if(!Number.isSafeInteger(postId)||postId<=0) return res.status(400).json({error:"Invalid post."});
+    const postId=clean(req.body?.post_id,80); if(!/^[0-9a-f-]{36}$/i.test(postId)) return res.status(400).json({error:"Invalid post."});
     try { const {data:c,error:ce}=await supabase.from("shrek_collections").select("user_id").eq("id",req.params.id).maybeSingle();
       if(ce) throw ce; if(!c||c.user_id!==req.socialUserId) return res.status(404).json({error:"Collection not found."});
       const {error}=await supabase.from("shrek_collection_items").upsert({collection_id:req.params.id,post_id:postId},{onConflict:"collection_id,post_id"});
@@ -238,8 +238,8 @@ module.exports = function registerSocialExpansion(app, supabase) {
     const theme=["default","dark","forest","ocean","sunset"].includes(req.body?.profile_theme)?req.body.profile_theme:"default";
     const banner=clean(req.body?.banner_url,2000);
     if(banner && !/^https:\/\//i.test(banner)) return res.status(400).json({error:"Banner URL must use HTTPS."});
-    const featured=req.body?.featured_post_id==null?null:Number(req.body.featured_post_id);
-    if(featured!==null&&(!Number.isSafeInteger(featured)||featured<=0)) return res.status(400).json({error:"Invalid featured post."});
+    const featured=req.body?.featured_post_id==null?null:clean(req.body.featured_post_id,80);
+    if(featured!==null&&!/^[0-9a-f-]{36}$/i.test(featured)) return res.status(400).json({error:"Invalid featured post."});
     try { const {data,error}=await supabase.from("shrek_profile_customization").upsert({user_id:req.socialUserId,banner_url:banner,profile_theme:theme,featured_post_id:featured,updated_at:new Date().toISOString()},{onConflict:"user_id"}).select().single();
       if(error) throw error; res.json({customization:data}); }
     catch(e){fail(res,e,"Could not save profile settings.");}
@@ -252,7 +252,7 @@ module.exports = function registerSocialExpansion(app, supabase) {
     catch(e){fail(res,e,"Could not load trending hashtags.");}
   });
   app.post("/api/social/hashtags/index/:postId", signedIn, async(req,res)=>{
-    const postId=Number(req.params.postId); if(!Number.isSafeInteger(postId)||postId<=0) return res.status(400).json({error:"Invalid post."});
+    const postId=clean(req.params.postId,80); if(!/^[0-9a-f-]{36}$/i.test(postId)) return res.status(400).json({error:"Invalid post."});
     const body=clean(req.body?.content,5000); const tags=[...new Set((body.match(/#[\p{L}\p{N}_]{1,40}/gu)||[]).map(x=>x.slice(1).toLowerCase()))].slice(0,15);
     try { const {error:de}=await supabase.from("shrek_post_hashtags").delete().eq("post_id",postId); if(de) throw de;
       if(tags.length){const {error}=await supabase.from("shrek_post_hashtags").insert(tags.map(tag=>({post_id:postId,tag})));if(error)throw error;}
@@ -283,4 +283,53 @@ module.exports = function registerSocialExpansion(app, supabase) {
       if(error) throw error; res.json({success:true}); }
     catch(e){fail(res,e,"Could not submit Challenge entry.");}
   });
+
+  app.get("/api/social/suggested", signedIn, async(req,res)=>{
+    try {
+      const {data:follows,error:fe}=await supabase.from("user_follows").select("followed_id").eq("follower_id",req.socialUserId);
+      if(fe) throw fe;
+      const excluded=[req.socialUserId,...(follows||[]).map(x=>x.followed_id)];
+      const {data,error}=await supabase.from("profiles").select("id,username,display_name,avatar,bio").not("id","in","("+excluded.join(",")+")").order("created_at",{ascending:false}).limit(20);
+      if(error) throw error; res.json({users:data||[]});
+    } catch(e){fail(res,e,"Could not load suggested users.");}
+  });
+  app.get("/api/social/profile/:userId", signedIn, async(req,res)=>{
+    try {
+      const {data:profile,error:pe}=await supabase.from("profiles").select("id,username,display_name,avatar,bio,created_at").eq("id",req.params.userId).maybeSingle();
+      if(pe) throw pe; if(!profile) return res.status(404).json({error:"Profile not found."});
+      const [followers,following,posts,custom]=await Promise.all([
+        supabase.from("user_follows").select("follower_id",{count:"exact",head:true}).eq("followed_id",profile.id),
+        supabase.from("user_follows").select("followed_id",{count:"exact",head:true}).eq("follower_id",profile.id),
+        supabase.from("posts").select("id",{count:"exact",head:true}).eq("user_id",profile.id),
+        supabase.from("shrek_profile_customization").select("banner_url,profile_theme,featured_post_id").eq("user_id",profile.id).maybeSingle()
+      ]);
+      for(const result of [followers,following,posts,custom]) if(result.error) throw result.error;
+      res.json({profile,stats:{followers:followers.count||0,following:following.count||0,posts:posts.count||0},customization:custom.data||null});
+    } catch(e){fail(res,e,"Could not load creator profile.");}
+  });
+  app.get("/api/social/creator/analytics", signedIn, async(req,res)=>{
+    try {
+      const [posts,followers,following,stories,groups]=await Promise.all([
+        supabase.from("posts").select("id,created_at",{count:"exact"}).eq("user_id",req.socialUserId),
+        supabase.from("user_follows").select("follower_id",{count:"exact",head:true}).eq("followed_id",req.socialUserId),
+        supabase.from("user_follows").select("followed_id",{count:"exact",head:true}).eq("follower_id",req.socialUserId),
+        supabase.from("shrek_stories").select("id",{count:"exact",head:true}).eq("user_id",req.socialUserId),
+        supabase.from("shrek_groups").select("id",{count:"exact",head:true}).eq("owner_id",req.socialUserId)
+      ]);
+      for(const result of [posts,followers,following,stories,groups]) if(result.error) throw result.error;
+      res.json({analytics:{posts:posts.count||0,followers:followers.count||0,following:following.count||0,stories:stories.count||0,groups_owned:groups.count||0}});
+    } catch(e){fail(res,e,"Could not load creator analytics.");}
+  });
+  app.get("/api/social/hashtags/:tag/posts", signedIn, async(req,res)=>{
+    const tag=clean(req.params.tag,40).toLowerCase().replace(/^#/,"");
+    if(!/^[\\p{L}\\p{N}_]{1,40}$/u.test(tag)) return res.status(400).json({error:"Invalid hashtag."});
+    try {
+      const {data:matches,error:me}=await supabase.from("shrek_post_hashtags").select("post_id").eq("tag",tag).order("created_at",{ascending:false}).limit(50);
+      if(me) throw me;
+      const ids=(matches||[]).map(x=>x.post_id); if(!ids.length) return res.json({tag,posts:[]});
+      const {data,error}=await supabase.from("posts").select("id,user_id,content,image_url,created_at").in("id",ids).order("created_at",{ascending:false});
+      if(error) throw error; res.json({tag,posts:data||[]});
+    } catch(e){fail(res,e,"Could not load hashtag posts.");}
+  });
+
 };
