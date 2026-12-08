@@ -254,7 +254,10 @@ module.exports = function registerSocialExpansion(app, supabase) {
   app.post("/api/social/hashtags/index/:postId", signedIn, async(req,res)=>{
     const postId=clean(req.params.postId,80); if(!/^[0-9a-f-]{36}$/i.test(postId)) return res.status(400).json({error:"Invalid post."});
     const body=clean(req.body?.content,5000); const tags=[...new Set((body.match(/#[\p{L}\p{N}_]{1,40}/gu)||[]).map(x=>x.slice(1).toLowerCase()))].slice(0,15);
-    try { const {error:de}=await supabase.from("shrek_post_hashtags").delete().eq("post_id",postId); if(de) throw de;
+    try {
+      const {data:post,error:postError}=await supabase.from("posts").select("id,user_id").eq("id",postId).maybeSingle();
+      if(postError) throw postError; if(!post||post.user_id!==req.socialUserId) return res.status(404).json({error:"Post not found."});
+      const {error:de}=await supabase.from("shrek_post_hashtags").delete().eq("post_id",postId); if(de) throw de;
       if(tags.length){const {error}=await supabase.from("shrek_post_hashtags").insert(tags.map(tag=>({post_id:postId,tag})));if(error)throw error;}
       res.json({success:true,hashtags:tags}); }
     catch(e){fail(res,e,"Could not index hashtags.");}
