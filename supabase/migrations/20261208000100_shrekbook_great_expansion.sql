@@ -123,7 +123,7 @@ create table if not exists public.shrek_collections (
 );
 create table if not exists public.shrek_collection_items (
   collection_id uuid not null references public.shrek_collections(id) on delete cascade,
-  post_id uuid not null,
+  post_id uuid not null references public.posts(id) on delete cascade,
   created_at timestamptz not null default now(),
   primary key (collection_id,post_id)
 );
@@ -146,7 +146,7 @@ create table if not exists public.shrek_profile_customization (
   user_id uuid primary key references public.profiles(id) on delete cascade,
   banner_url text not null default '',
   profile_theme text not null default 'default',
-  featured_post_id uuid,
+  featured_post_id uuid references public.posts(id) on delete set null,
   updated_at timestamptz not null default now()
 );
 create table if not exists public.shrek_challenges (
