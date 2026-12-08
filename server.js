@@ -397,6 +397,10 @@ app.get("/api/shreksearch", async (req, res) => {
 
 
 
+// ShrekBook Great Expansion routes (Houses are intentionally disabled at the API boundary).
+app.use("/api/houses", (req, res) => res.status(410).json({ error: "Houses have been retired. Existing house data is preserved." }));
+require("./social-expansion")(app, supabase);
+
 const server =
     http.createServer(app);
 
