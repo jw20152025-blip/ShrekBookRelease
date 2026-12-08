@@ -166,7 +166,7 @@ create table if not exists public.shrek_challenge_entries (
   primary key (challenge_id,user_id)
 );
 create table if not exists public.shrek_post_hashtags (
-  post_id uuid not null,
+  post_id uuid not null references public.posts(id) on delete cascade,
   tag text not null check (char_length(tag) between 1 and 40),
   created_at timestamptz not null default now(),
   primary key (post_id,tag)
