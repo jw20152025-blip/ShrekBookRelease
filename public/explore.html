@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShrekBook — Explore</title><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/themes.css"><style>
+.social-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.social-card{background:var(--card-bg,white);border-radius:16px;padding:18px;box-shadow:0 3px 14px #0001}.social-card h2{margin-top:0}.social-card button{margin:4px}.social-list{display:grid;gap:8px}.social-item{padding:10px;border-radius:10px;background:#8881}.social-muted{opacity:.7;font-size:.9rem}#social-status{min-height:1.5em}
+</style></head><body><header class="navbar"><div class="navbar-inner"><a class="logo" href="/">🧌 ShrekBook</a><nav><a href="/">Home</a><a href="/profile.html">Profile</a><a href="/shrekchat.html">ShrekChat</a></nav></div></header>
+<main class="container"><h1>🌍 Explore ShrekBook</h1><p>Find communities, events, polls, Stories and more.</p><p id="social-status" role="status"></p>
+<div class="social-grid">
+<section class="social-card"><h2>🧭 Suggested creators</h2><div id="suggested" class="social-list"></div></section>
+<section class="social-card"><h2>👥 Following</h2><p>Build your personal feed by following people.</p><div id="following" class="social-list"></div></section>
+<section class="social-card"><h2>✨ Stories</h2><p>Stories disappear after 24 hours.</p><div id="stories" class="social-list"></div><input id="story-url" placeholder="HTTPS media URL"><input id="story-caption" placeholder="Caption"><button onclick="publishStory()">Post Story</button></section>
+<section class="social-card"><h2>🧩 Groups</h2><div id="groups" class="social-list"></div><input id="group-name" placeholder="New group name"><input id="group-description" placeholder="Description"><button onclick="createGroup()">Create Group</button></section>
+<section class="social-card"><h2>📊 Polls</h2><div id="polls" class="social-list"></div><input id="poll-question" placeholder="Ask a question"><input id="poll-options" placeholder="Options separated by commas"><button onclick="createPoll()">Create Poll</button></section>
+<section class="social-card"><h2>📅 Events</h2><div id="events" class="social-list"></div><input id="event-title" placeholder="Event title"><input id="event-date" type="datetime-local"><button onclick="createEvent()">Create Event</button></section>
+<section class="social-card"><h2>🔥 Trending hashtags</h2><div id="trending" class="social-list"></div></section>
+<section class="social-card"><h2>📚 Collections</h2><div id="collections" class="social-list"></div><input id="collection-title" placeholder="Collection title"><button onclick="createCollection()">Create Collection</button></section>
+<section class="social-card"><h2>🎯 Community challenges</h2><div id="challenges" class="social-list"></div></section>
+<section class="social-card"><h2>✉️ Message requests</h2><div id="threads" class="social-list"></div><p class="social-muted">New conversations start as requests. You can block or report accounts; messages unlock only after acceptance.</p></section>
+<section class="social-card"><h2>🎨 Profile customization</h2><input id="profile-banner" placeholder="HTTPS banner image URL"><select id="profile-theme"><option value="default">Default</option><option value="dark">Dark</option><option value="forest">Forest</option><option value="ocean">Ocean</option><option value="sunset">Sunset</option></select><button onclick="saveProfile()">Save profile style</button></section>
+<section class="social-card"><h2>📈 Creator analytics</h2><div id="analytics" class="social-list"></div></section>
+<section class="social-card"><h2>🔗 Your invite code</h2><div id="referral" class="social-list"></div></section>
+</div></main>
+<script>
+async function api(path,opts={}){const r=await fetch(path,{credentials:"include",headers:{"Content-Type":"application/json"},...opts});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"Request failed");return d}
+function item(target,title,sub=""){const el=document.createElement("div");el.className="social-item";const h=document.createElement("strong");h.textContent=title;el.append(h);if(sub){const p=document.createElement("div");p.className="social-muted";p.textContent=sub;el.append(p)}target.append(el);return el}
+function status(s){document.getElementById("social-status").textContent=s}
+async function load(){try{
+const [f,s,g,p,e,t,c,ch,dm,ref,suggested,analytics,custom]=await Promise.all(["/api/social/following","/api/social/stories","/api/social/groups","/api/social/polls","/api/social/events","/api/social/trending","/api/social/collections","/api/social/challenges","/api/social/dm/threads","/api/social/referral","/api/social/suggested","/api/social/creator/analytics","/api/social/profile/customization"].map(x=>api(x)));
+for(const [id,rows,key,label] of [["suggested",suggested.users,"display_name","Creator"],["following",f.following,"followed_id","Following"],["stories",s.stories,"caption","Story"],["groups",g.groups,"name","Group"],["polls",p.polls,"question","Poll"],["events",e.events,"title","Event"],["collections",c.collections,"title","Collection"],["challenges",ch.challenges,"title","Challenge"],["threads",dm.threads,"status","Conversation"]]){const el=document.getElementById(id);el.replaceChildren();(rows||[]).forEach(x=>item(el,x[key]||label,x.created_at||x.status||""));if(!rows?.length)item(el,"Nothing here yet");}
+const tr=document.getElementById("trending");tr.replaceChildren();t.hashtags.forEach(x=>item(tr,"#"+x.tag,x.count+" mentions"));if(!t.hashtags.length)item(tr,"No trending tags yet");
+document.getElementById("referral").textContent=ref.referral.code+" · "+ref.referral.uses+" uses";
+document.getElementById("analytics").textContent=Object.entries(analytics.analytics).map(([k,v])=>k.replace("_"," ")+": "+v).join(" · ");
+document.getElementById("profile-banner").value=custom.customization.banner_url||"";document.getElementById("profile-theme").value=custom.customization.profile_theme||"default";
+}catch(e){status(e.message+" — please log in and try again.")}}
+async function act(path,body){try{await api(path,{method:"POST",body:JSON.stringify(body)});status("Saved!");load()}catch(e){status(e.message)}}
+function publishStory(){act("/api/social/stories",{media_url:document.getElementById("story-url").value,caption:document.getElementById("story-caption").value})}
+function createGroup(){act("/api/social/groups",{name:document.getElementById("group-name").value,description:document.getElementById("group-description").value})}
+function createPoll(){act("/api/social/polls",{question:document.getElementById("poll-question").value,options:document.getElementById("poll-options").value.split(",")})}
+function createEvent(){act("/api/social/events",{title:document.getElementById("event-title").value,starts_at:new Date(document.getElementById("event-date").value).toISOString()})}
+function createCollection(){act("/api/social/collections",{title:document.getElementById("collection-title").value})}
+function saveProfile(){api("/api/social/profile/customization",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({banner_url:document.getElementById("profile-banner").value,profile_theme:document.getElementById("profile-theme").value})}).then(()=>status("Profile appearance saved!")).catch(e=>status(e.message))}
+load();
+</script></body></html>
