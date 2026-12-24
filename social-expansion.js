@@ -105,9 +105,27 @@ module.exports = function registerSocialExpansion(app, supabase) {
 
   // Polls and one-vote-per-user.
   app.get("/api/social/polls", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_polls").select("*").order("created_at",{ascending:false}).limit(50);
-      if(error) throw error; res.json({polls:data||[]}); }
-    catch(e){fail(res,e,"Could not load Polls.");}
+    try {
+      const {data,error}=await supabase.from("shrek_polls").select("*").order("created_at",{ascending:false}).limit(50);
+      if(error) throw error;
+      const polls=data||[];
+      const ids=polls.map(p=>p.id);
+      const voteResult=ids.length
+        ? await supabase.from("shrek_poll_votes").select("poll_id,user_id,option_index").in("poll_id",ids)
+        : {data:[],error:null};
+      if(voteResult.error) throw voteResult.error;
+      const votesByPoll=new Map();
+      for(const vote of voteResult.data||[]){
+        if(!votesByPoll.has(vote.poll_id)) votesByPoll.set(vote.poll_id,{counts:[],my_vote:null});
+        const stats=votesByPoll.get(vote.poll_id);
+        stats.counts[vote.option_index]=(stats.counts[vote.option_index]||0)+1;
+        if(vote.user_id===req.socialUserId) stats.my_vote=vote.option_index;
+      }
+      res.json({polls:polls.map(p=>{
+        const stats=votesByPoll.get(p.id)||{counts:[],my_vote:null};
+        return {...p,vote_counts:(p.options||[]).map((_,i)=>stats.counts[i]||0),my_vote:stats.my_vote};
+      })});
+    } catch(e){fail(res,e,"Could not load Polls.");}
   });
   app.post("/api/social/polls", signedIn, async(req,res)=>{
     const question=clean(req.body?.question,240), options=Array.isArray(req.body?.options)?req.body.options.map(x=>clean(x,80)).filter(Boolean):[];
@@ -129,9 +147,23 @@ module.exports = function registerSocialExpansion(app, supabase) {
 
   // Events.
   app.get("/api/social/events", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_events").select("*").eq("visibility","public").gte("starts_at",new Date(Date.now()-86400000).toISOString()).order("starts_at").limit(100);
-      if(error) throw error; res.json({events:data||[]}); }
-    catch(e){fail(res,e,"Could not load Events.");}
+    try {
+      const {data,error}=await supabase.from("shrek_events").select("*").eq("visibility","public").gte("starts_at",new Date(Date.now()-86400000).toISOString()).order("starts_at").limit(100);
+      if(error) throw error;
+      const events=data||[], ids=events.map(event=>event.id);
+      const rsvps=ids.length
+        ? await supabase.from("shrek_event_rsvps").select("event_id,user_id,response").in("event_id",ids)
+        : {data:[],error:null};
+      if(rsvps.error) throw rsvps.error;
+      const stats=new Map();
+      for(const row of rsvps.data||[]){
+        if(!stats.has(row.event_id)) stats.set(row.event_id,{going:0,interested:0,not_going:0,my_response:null});
+        const item=stats.get(row.event_id);
+        item[row.response]=(item[row.response]||0)+1;
+        if(row.user_id===req.socialUserId) item.my_response=row.response;
+      }
+      res.json({events:events.map(event=>({...event,rsvp_stats:stats.get(event.id)||{going:0,interested:0,not_going:0,my_response:null}}))});
+    } catch(e){fail(res,e,"Could not load Events.");}
   });
   app.post("/api/social/events", signedIn, async(req,res)=>{
     const title=clean(req.body?.title,100), starts_at=req.body?.starts_at;
@@ -245,11 +277,17 @@ module.exports = function registerSocialExpansion(app, supabase) {
     catch(e){fail(res,e,"Could not save profile settings.");}
   });
   app.get("/api/social/trending", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_post_hashtags").select("tag").order("created_at",{ascending:false}).limit(500);
-      if(error) throw error; const counts={}; for(const row of data||[]) counts[row.tag]=(counts[row.tag]||0)+1;
-      const trending=Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,20).map(([tag,count])=>({tag,count}));
-      res.json({hashtags:trending}); }
-    catch(e){fail(res,e,"Could not load trending hashtags.");}
+    try {
+      const {data,error}=await supabase.from("posts").select("content,created_at").order("created_at",{ascending:false}).limit(1000);
+      if(error) throw error;
+      const counts=new Map();
+      for(const post of data||[]){
+        const tags=(post.content||"").match(/#[\p{L}\p{N}_]{1,40}/gu)||[];
+        for(const raw of tags){const tag=raw.slice(1).toLowerCase();counts.set(tag,(counts.get(tag)||0)+1);}
+      }
+      const hashtags=[...counts.entries()].sort((a,b)=>b[1]-a[1]).slice(0,20).map(([tag,count])=>({tag,count}));
+      res.json({hashtags});
+    } catch(e){fail(res,e,"Could not load trending hashtags.");}
   });
   app.post("/api/social/hashtags/index/:postId", signedIn, async(req,res)=>{
     const postId=clean(req.params.postId,80); if(!/^[0-9a-f-]{36}$/i.test(postId)) return res.status(400).json({error:"Invalid post."});
@@ -325,13 +363,19 @@ module.exports = function registerSocialExpansion(app, supabase) {
   });
   app.get("/api/social/hashtags/:tag/posts", signedIn, async(req,res)=>{
     const tag=clean(req.params.tag,40).toLowerCase().replace(/^#/,"");
-    if(!/^[\\p{L}\\p{N}_]{1,40}$/u.test(tag)) return res.status(400).json({error:"Invalid hashtag."});
+    if(!/^[\p{L}\p{N}_]{1,40}$/u.test(tag)) return res.status(400).json({error:"Invalid hashtag."});
     try {
-      const {data:matches,error:me}=await supabase.from("shrek_post_hashtags").select("post_id").eq("tag",tag).order("created_at",{ascending:false}).limit(50);
-      if(me) throw me;
-      const ids=(matches||[]).map(x=>x.post_id); if(!ids.length) return res.json({tag,posts:[]});
-      const {data,error}=await supabase.from("posts").select("id,user_id,content,image_url,created_at").in("id",ids).order("created_at",{ascending:false});
-      if(error) throw error; res.json({tag,posts:data||[]});
+      const {data,error}=await supabase.from("posts").select("id,user_id,content,image_url,created_at").order("created_at",{ascending:false}).limit(1000);
+      if(error) throw error;
+      const needle=new RegExp("(^|[^\\p{L}\\p{N}_])#"+tag+"(?![\\p{L}\\p{N}_])","iu");
+      const matches=(data||[]).filter(post=>needle.test(post.content||"")).slice(0,50);
+      const ids=[...new Set(matches.map(post=>post.user_id))];
+      const profileResult=ids.length
+        ? await supabase.from("profiles").select("id,username,display_name,avatar").in("id",ids)
+        : {data:[],error:null};
+      if(profileResult.error) throw profileResult.error;
+      const profiles=new Map((profileResult.data||[]).map(profile=>[profile.id,profile]));
+      res.json({tag,posts:matches.map(post=>({...post,...(profiles.get(post.user_id)||{})}))});
     } catch(e){fail(res,e,"Could not load hashtag posts.");}
   });
 
