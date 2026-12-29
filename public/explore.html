@@ -83,7 +83,7 @@
 <section class="explore-card member-only"><h2>📅 Upcoming events</h2><div id="events" class="explore-list"></div>
 <form id="event-form" class="explore-form"><input id="event-title" maxlength="100" placeholder="Event title" required><input id="event-date" type="datetime-local" required><input id="event-location" maxlength="120" placeholder="Location (optional)"><textarea id="event-description" maxlength="1500" placeholder="Event details (optional)"></textarea><button type="submit">Create event</button></form></section>
 <section class="explore-card member-only"><h2>🎯 Community challenges</h2><div id="challenges" class="explore-list"></div></section>
-<section class="explore-card member-only" id="group-panel"><h2 id="group-panel-title">Group</h2><div id="group-posts" class="explore-list"></div><form id="group-post-form" class="explore-form"><textarea id="group-post-content" maxlength="5000" placeholder="Write a post for this group…"></textarea><button type="submit">Post to group</button></form></section>
+<section class="explore-card member-only" id="group-panel"><h2 id="group-panel-title">Group</h2><div id="group-actions" class="explore-actions"></div><div id="group-posts" class="explore-list"></div><form id="group-post-form" class="explore-form"><textarea id="group-post-content" maxlength="5000" placeholder="Write a post for this group…"></textarea><button type="submit">Post to group</button></form></section>
 <section class="explore-card member-only" id="dm-panel"><h2 id="dm-panel-title">Conversation</h2><div id="dm-messages" class="explore-list"></div><form id="dm-form" class="explore-form"><textarea id="dm-content" maxlength="4000" placeholder="Write a message…" required></textarea><button type="submit">Send message</button></form></section>
 </div>
 
@@ -103,7 +103,7 @@
 <script>
 (function(){
 "use strict";
-var me=null,activeGroup=null,activeThread=null;
+var me=null,activeGroup=null,activeThread=null,collectionCache=[];
 var $=function(id){return document.getElementById(id);};
 function el(tag,cls,txt){var n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined)n.textContent=txt;return n;}
 function setStatus(message){$("page-status").textContent=message||"";}
@@ -113,18 +113,90 @@ function api(path,options){options=options||{};var headers=Object.assign({"Accep
 function actionButton(label,fn,cls){var b=el("button",cls||"secondary-button",label);b.type="button";b.addEventListener("click",function(){Promise.resolve(fn()).catch(function(e){setStatus(e.message);});});return b;}
 function profileLink(id,name){var a=el("a","explore-link",name||"ShrekBook member");a.href="/profile.html?id="+encodeURIComponent(id);return a;}
 function userRow(user,actions){var row=el("div","explore-row");var img=el("img","explore-avatar");img.alt="";img.src=safeHttps(user.avatar)||"/default-avatar.png";img.onerror=function(){this.src="/default-avatar.png";};row.append(img);var main=el("div","explore-row-main");var name=profileLink(user.id,user.display_name||user.username||"Creator");main.append(name);main.append(el("small","",user.username?"@"+user.username:"ShrekBook creator"));if(user.bio)main.append(el("small","",user.bio));row.append(main);if(actions)row.append(actions);return row;}
-function postCard(post){var card=el("article","explore-post");var head=el("div","explore-post-head");var avatar=el("img","explore-avatar");avatar.src=safeHttps(post.avatar)||"/default-avatar.png";avatar.alt="";avatar.onerror=function(){this.src="/default-avatar.png";};head.append(avatar);var info=el("div","explore-row-main");info.append(profileLink(post.user_id,post.display_name||post.username||"ShrekBook member"));info.append(el("small","",post.created_at?new Date(post.created_at).toLocaleString():""));head.append(info);card.append(head);if(post.content)card.append(el("p","explore-post-content",post.content));var media=safeHttps(post.image_url);if(media){var img=el("img","post-media");img.src=media;img.alt="Post attachment";img.loading="lazy";card.append(img);}var tags=(post.content||"").match(/#[\p{L}\p{N}_]{1,40}/gu)||[];if(tags.length){var tagWrap=el("div");Array.from(new Set(tags)).forEach(function(tag){var a=el("a","explore-tag",tag);a.href="#";a.addEventListener("click",function(ev){ev.preventDefault();loadHashtag(tag.slice(1));});tagWrap.append(a);});card.append(tagWrap);}return card;}
+function postCard(post){
+ var card=el("article","explore-post"),head=el("div","explore-post-head"),avatar=el("img","explore-avatar");
+ avatar.src=safeHttps(post.avatar)||"/default-avatar.png";avatar.alt="";avatar.onerror=function(){this.src="/default-avatar.png";};head.append(avatar);
+ var info=el("div","explore-row-main");info.append(profileLink(post.user_id,post.display_name||post.username||"ShrekBook member"));
+ info.append(el("small","",post.created_at?new Date(post.created_at).toLocaleString():""));head.append(info);card.append(head);
+ if(post.content)card.append(el("p","explore-post-content",post.content));
+ var media=safeHttps(post.image_url);if(media){var img=el("img","post-media");img.src=media;img.alt="Post attachment";img.loading="lazy";card.append(img);}
+ var tags=(post.content||"").match(/#[\p{L}\p{N}_]{1,40}/gu)||[];
+ if(tags.length){var tagWrap=el("div");Array.from(new Set(tags)).forEach(function(tag){var a=el("a","explore-tag",tag);a.href="#";a.addEventListener("click",function(ev){ev.preventDefault();loadHashtag(tag.slice(1));});tagWrap.append(a);});card.append(tagWrap);}
+ if(me&&collectionCache.length){
+  var tools=el("div","explore-actions"),select=el("select");select.setAttribute("aria-label","Choose a collection");
+  select.append(el("option","","Save to collection…"));collectionCache.forEach(function(c){var option=el("option","",c.title);option.value=c.id;select.append(option);});
+  tools.append(select);tools.append(actionButton("Save",async function(){if(!select.value)throw new Error("Choose a collection first.");await api("/api/social/collections/"+encodeURIComponent(select.value)+"/items",{method:"POST",body:JSON.stringify({post_id:post.id})});setStatus("Post saved to "+select.options[select.selectedIndex].text+".");select.value="";}));
+  card.append(tools);
+ }
+ return card;
+}
 async function loadPosts(){var target=$("discover-posts");try{var posts=await api("/api/posts");target.replaceChildren();if(!Array.isArray(posts)||!posts.length){empty(target,"No public posts yet. Be the first to share something!");return;}posts.forEach(function(p){target.append(postCard(p));});}catch(e){empty(target,"Posts couldn't load: "+e.message);}}
 async function loadSuggested(){var target=$("suggested");try{var data=await api("/api/social/suggested");target.replaceChildren();(data.users||[]).forEach(function(u){var actions=el("div","explore-actions");actions.append(actionButton("＋ Follow",async function(){await api("/api/social/follow/"+encodeURIComponent(u.id),{method:"POST",body:"{}"});setStatus("You're now following "+(u.display_name||u.username)+".");await Promise.all([loadSuggested(),loadFollowing()]);}));actions.append(actionButton("Message",async function(){await api("/api/social/dm/request",{method:"POST",body:JSON.stringify({user_id:u.id})});setStatus("Message request sent.");await loadThreads();}));target.append(userRow(u,actions));});if(!target.children.length)empty(target,"You're following everyone we can suggest. Nice!");}catch(e){empty(target,e.message);}}
 async function loadFollowing(){var target=$("following");try{var data=await api("/api/social/following");target.replaceChildren();var rows=data.following||[];for(var i=0;i<rows.length;i++){var id=rows[i].followed_id;try{var result=await api("/api/social/profile/"+encodeURIComponent(id));var u=result.profile;var actions=el("div","explore-actions");actions.append(actionButton("Unfollow",async function(uid){return async function(){await api("/api/social/follow/"+encodeURIComponent(uid),{method:"DELETE"});await loadFollowing();await loadSuggested();};}(id)));target.append(userRow(u,actions));}catch(_){target.append(el("div","explore-row","A followed account is unavailable."));}}if(!target.children.length)empty(target,"Follow creators to build your own community feed.");}catch(e){empty(target,e.message);}}
 async function loadStories(){var target=$("stories");try{var data=await api("/api/social/stories");target.replaceChildren();(data.stories||[]).forEach(function(s){var card=el("div","explore-story");var src=safeHttps(s.media_url);if(src){var img=el("img");img.src=src;img.alt=s.caption||"Story";img.loading="lazy";card.append(img);}card.append(el("strong","",s.caption||"Story"));card.append(el("small","explore-muted",new Date(s.created_at).toLocaleString()));target.append(card);});if(!target.children.length)empty(target,"No active Stories yet.");}catch(e){empty(target,e.message);}}
-async function loadGroups(){var target=$("groups");try{var data=await api("/api/social/groups");target.replaceChildren();(data.groups||[]).forEach(function(g){var row=el("div","explore-row");var main=el("div","explore-row-main");main.append(el("strong","",g.name));main.append(el("small","",g.description||"A ShrekBook community"));row.append(main);var actions=el("div","explore-actions");actions.append(actionButton("Join",async function(){var r=await api("/api/social/groups/"+encodeURIComponent(g.id)+"/join",{method:"POST",body:"{}"});setStatus(r.status==="pending"?"Join request sent.":"You joined "+g.name+".");if(r.status==="active")await openGroup(g); }));actions.append(actionButton("Open",function(){return openGroup(g);}));row.append(actions);target.append(row);});if(!target.children.length)empty(target,"No public groups yet. Create the first one!");}catch(e){empty(target,e.message);}}
-async function openGroup(group){activeGroup=group;$("group-panel").style.display="block";$("group-panel-title").textContent="🧩 "+group.name;$("group-posts").replaceChildren();try{var data=await api("/api/social/groups/"+encodeURIComponent(group.id)+"/posts");(data.posts||[]).forEach(function(p){var card=el("div","explore-post");card.append(el("p","explore-post-content",p.content));card.append(el("small","explore-muted",new Date(p.created_at).toLocaleString()));$("group-posts").append(card);});if(!$("group-posts").children.length)empty($("group-posts"),"No posts in this group yet.");$("group-panel").scrollIntoView({behavior:"smooth",block:"start"});}catch(e){empty($("group-posts"),e.message);}}
+async function loadGroups(){
+ var target=$("groups");
+ try{
+  var data=await api("/api/social/groups");target.replaceChildren();
+  (data.groups||[]).forEach(function(g){
+   var row=el("div","explore-row"),main=el("div","explore-row-main");
+   main.append(el("strong","",g.name));main.append(el("small","",g.description||"A ShrekBook community"));
+   var status=g.membership_status;
+   main.append(el("small","explore-muted",status==="active"?"You're a member":status==="pending"?"Join request pending":"Public group"));
+   row.append(main);var actions=el("div","explore-actions");
+   if(status==="active"){
+    actions.append(actionButton("Open",function(){return openGroup(g);}));
+    if(g.membership_role!=="owner")actions.append(actionButton("Leave",async function(){
+     if(!confirm("Leave "+g.name+"?"))return;
+     await api("/api/social/groups/"+encodeURIComponent(g.id)+"/membership",{method:"DELETE"});
+     setStatus("You left "+g.name+".");await loadGroups();
+    }));
+   }else if(status==="pending"){
+    actions.append(actionButton("Request pending",function(){setStatus("Your request to join "+g.name+" is pending.");}));
+   }else{
+    actions.append(actionButton("Join group",async function(){
+     var r=await api("/api/social/groups/"+encodeURIComponent(g.id)+"/join",{method:"POST",body:"{}"});
+     setStatus(r.status==="pending"?"Join request sent.":"You joined "+g.name+".");
+     await loadGroups();if(r.status==="active")await openGroup(g);
+    }));
+   }
+   row.append(actions);target.append(row);
+  });
+  if(!target.children.length)empty(target,"No public groups yet. Create the first one!");
+ }catch(e){empty(target,e.message);}
+}
+async function openGroup(group){
+ activeGroup=group;$("group-panel").style.display="block";$("group-panel-title").textContent="🧩 "+group.name;
+ $("group-actions").replaceChildren();
+ if(group.membership_role!=="owner")$("group-actions").append(actionButton("Leave group",async function(){
+  if(!confirm("Leave "+group.name+"?"))return;
+  await api("/api/social/groups/"+encodeURIComponent(group.id)+"/membership",{method:"DELETE"});
+  activeGroup=null;$("group-panel").style.display="none";setStatus("You left "+group.name+".");await loadGroups();
+ }));
+ $("group-post-form").hidden=false;$("group-posts").replaceChildren();
+ try{
+  var data=await api("/api/social/groups/"+encodeURIComponent(group.id)+"/posts");
+  (data.posts||[]).forEach(function(p){var card=el("div","explore-post");card.append(el("p","explore-post-content",p.content));card.append(el("small","explore-muted",new Date(p.created_at).toLocaleString()));$("group-posts").append(card);});
+  if(!$("group-posts").children.length)empty($("group-posts"),"No posts in this group yet.");
+  $("group-panel").scrollIntoView({behavior:"smooth",block:"start"});
+ }catch(e){$("group-post-form").hidden=true;empty($("group-posts"),e.message);}
+}
 async function loadPolls(){var target=$("polls");try{var data=await api("/api/social/polls");target.replaceChildren();(data.polls||[]).forEach(function(p){var card=el("div","explore-post");card.append(el("strong","",p.question));var total=(p.vote_counts||[]).reduce(function(a,b){return a+b;},0);var closed=p.closes_at&&Date.parse(p.closes_at)<Date.now();(p.options||[]).forEach(function(option,index){var count=(p.vote_counts||[])[index]||0;var percent=total?Math.round(count*100/total):0;var label=option+" · "+count+" vote"+(count===1?"":"s")+" ("+percent+"%)"+(p.my_vote===index?" ✓":"");var btn=actionButton(label,async function(){await api("/api/social/polls/"+encodeURIComponent(p.id)+"/vote",{method:"POST",body:JSON.stringify({option_index:index})});setStatus("Vote recorded — thanks for participating!");await loadPolls();},"explore-poll-option");btn.disabled=p.my_vote!==null||closed;card.append(btn);});card.append(el("small","explore-muted",total+" total votes"+(closed?" · Closed":p.my_vote!==null?" · Your vote is recorded":" · Choose an option")));target.append(card);});if(!target.children.length)empty(target,"No polls yet. Start one!");}catch(e){empty(target,e.message);}}
 async function loadEvents(){var target=$("events");try{var data=await api("/api/social/events");target.replaceChildren();(data.events||[]).forEach(function(ev){var row=el("div","explore-row");var main=el("div","explore-row-main");main.append(el("strong","",ev.title));main.append(el("small","",new Date(ev.starts_at).toLocaleString()+(ev.location_label?" · "+ev.location_label:"")));if(ev.description)main.append(el("small","",ev.description));var stats=ev.rsvp_stats||{};main.append(el("small","explore-muted",(stats.going||0)+" going · "+(stats.interested||0)+" interested"));row.append(main);var actions=el("div","explore-actions");actions.append(actionButton((stats.my_response==="going"?"✓ ":"")+"Going",async function(){await api("/api/social/events/"+encodeURIComponent(ev.id)+"/rsvp",{method:"POST",body:JSON.stringify({response:"going"})});setStatus("RSVP saved.");await loadEvents();}));actions.append(actionButton((stats.my_response==="interested"?"✓ ":"")+"Interested",async function(){await api("/api/social/events/"+encodeURIComponent(ev.id)+"/rsvp",{method:"POST",body:JSON.stringify({response:"interested"})});setStatus("RSVP saved.");await loadEvents();}));row.append(actions);target.append(row);});if(!target.children.length)empty(target,"No upcoming events. Organize something!");}catch(e){empty(target,e.message);}}
 async function loadTrending(){var target=$("trending");try{var data=await api("/api/social/trending");target.replaceChildren();(data.hashtags||[]).forEach(function(t){target.append(actionButton("#"+t.tag+" · "+t.count,function(){return loadHashtag(t.tag);},"explore-tag"));});if(!target.children.length)empty(target,"Hashtags will appear here as posts are tagged.");}catch(e){empty(target,e.message);}}
 async function loadHashtag(tag){var target=$("hashtag-posts");target.replaceChildren(el("strong","","Posts tagged #"+tag));try{var data=await api("/api/social/hashtags/"+encodeURIComponent(tag)+"/posts");(data.posts||[]).forEach(function(p){target.append(postCard(p));});if(target.children.length===1)target.append(el("small","explore-muted","No indexed posts for this hashtag yet."));}catch(e){target.append(el("small","explore-muted",e.message));}}
-async function loadCollections(){var target=$("collections");try{var data=await api("/api/social/collections");target.replaceChildren();(data.collections||[]).forEach(function(c){var row=el("div","explore-row");var main=el("div","explore-row-main");main.append(el("strong","",c.title));main.append(el("small","",c.visibility==="public"?"Public collection":"Private collection"));if(c.description)main.append(el("small","",c.description));row.append(main);target.append(row);});if(!target.children.length)empty(target,"Save your favorite posts into a collection.");}catch(e){empty(target,e.message);}}
+async function loadCollections(){
+ var target=$("collections");
+ try{
+  var data=await api("/api/social/collections");collectionCache=data.collections||[];target.replaceChildren();
+  collectionCache.forEach(function(c){var row=el("div","explore-row"),main=el("div","explore-row-main");
+   main.append(el("strong","",c.title));main.append(el("small","",c.visibility==="public"?"Public collection":"Private collection"));
+   if(c.description)main.append(el("small","",c.description));row.append(main);target.append(row);
+  });
+  if(!target.children.length)empty(target,"Create a collection, then save posts into it from the Discover feed.");
+  await loadPosts();
+ }catch(e){collectionCache=[];empty(target,e.message);}
+}
 async function loadChallenges(){var target=$("challenges");try{var data=await api("/api/social/challenges");target.replaceChildren();(data.challenges||[]).forEach(function(c){var card=el("div","explore-post");card.append(el("strong","",c.title));if(c.description)card.append(el("p","",c.description));var form=el("form","explore-form");var input=el("textarea");input.maxLength=2000;input.placeholder="Write your challenge entry…";var submit=el("button","","Submit entry");submit.type="submit";form.append(input,submit);form.addEventListener("submit",async function(ev){ev.preventDefault();try{await api("/api/social/challenges/"+encodeURIComponent(c.id)+"/enter",{method:"POST",body:JSON.stringify({entry_text:input.value})});input.value="";setStatus("Challenge entry submitted!");}catch(e){setStatus(e.message);}});card.append(form);target.append(card);});if(!target.children.length)empty(target,"No active community challenges right now.");}catch(e){empty(target,e.message);}}
 async function loadThreads(){var target=$("threads");try{var data=await api("/api/social/dm/threads");target.replaceChildren();(data.threads||[]).forEach(function(t){var other=t.user_a===me.id?t.user_b:t.user_a;var row=el("div","explore-row");var main=el("div","explore-row-main");main.append(el("strong","", "Conversation"));main.append(el("small","",t.status==="pending"?(t.requested_by===me.id?"Request sent":"New message request"):t.status));row.append(main);var actions=el("div","explore-actions");if(t.status==="pending"&&t.requested_by!==me.id){actions.append(actionButton("Accept",async function(){await api("/api/social/dm/"+encodeURIComponent(t.id)+"/respond",{method:"POST",body:JSON.stringify({accept:true})});await loadThreads();}));actions.append(actionButton("Decline",async function(){await api("/api/social/dm/"+encodeURIComponent(t.id)+"/respond",{method:"POST",body:JSON.stringify({accept:false})});await loadThreads();}));}if(t.status==="accepted")actions.append(actionButton("Open",function(){return openThread(t);}));if(t.status!=="blocked")actions.append(actionButton("Block",async function(){await api("/api/social/block/"+encodeURIComponent(other),{method:"POST",body:"{}"});setStatus("Account blocked.");await loadThreads();}));row.append(actions);target.append(row);});if(!target.children.length)empty(target,"No message requests or conversations.");}catch(e){empty(target,e.message);}}
 async function openThread(thread){activeThread=thread;$("dm-panel").style.display="block";$("dm-panel-title").textContent="✉️ Conversation";await loadMessages();$("dm-panel").scrollIntoView({behavior:"smooth",block:"start"});}

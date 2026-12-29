@@ -67,9 +67,23 @@ module.exports = function registerSocialExpansion(app, supabase) {
 
   // Groups: public groups can be joined immediately; private groups create a pending request.
   app.get("/api/social/groups", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_groups").select("id,owner_id,name,description,visibility,created_at").eq("visibility","public").order("created_at",{ascending:false}).limit(50);
-      if(error) throw error; res.json({groups:data||[]}); }
-    catch(e){fail(res,e,"Could not load Groups.");}
+    try {
+      const {data,error}=await supabase.from("shrek_groups")
+        .select("id,owner_id,name,description,visibility,created_at")
+        .eq("visibility","public").order("created_at",{ascending:false}).limit(50);
+      if(error) throw error;
+      const groups=data||[], ids=groups.map(group=>group.id);
+      const memberships=ids.length
+        ? await supabase.from("shrek_group_members").select("group_id,status,role")
+            .eq("user_id",req.socialUserId).in("group_id",ids)
+        : {data:[],error:null};
+      if(memberships.error) throw memberships.error;
+      const byGroup=new Map((memberships.data||[]).map(row=>[row.group_id,row]));
+      res.json({groups:groups.map(group=>{
+        const membership=byGroup.get(group.id);
+        return {...group,membership_status:membership?.status||null,membership_role:membership?.role||null};
+      })});
+    } catch(e){fail(res,e,"Could not load Groups.");}
   });
   app.post("/api/social/groups", signedIn, async(req,res)=>{
     const name=clean(req.body?.name,60), description=clean(req.body?.description,500), visibility=req.body?.visibility==="private"?"private":"public";
@@ -77,15 +91,46 @@ module.exports = function registerSocialExpansion(app, supabase) {
     try { const {data,error}=await supabase.from("shrek_groups").insert({owner_id:req.socialUserId,name,description,visibility}).select().single();
       if(error) throw error;
       const {error:me}=await supabase.from("shrek_group_members").insert({group_id:data.id,user_id:req.socialUserId,role:"owner",status:"active"});
-      if(me) throw me; res.status(201).json({group:data}); }
+      if(me) {
+        const rollback=await supabase.from("shrek_groups").delete().eq("id",data.id);
+        if(rollback.error) console.error("[SOCIAL EXPANSION] Group creation rollback failed:",rollback.error);
+        throw me;
+      }
+      res.status(201).json({group:data}); }
     catch(e){fail(res,e,"Could not create Group.");}
   });
   app.post("/api/social/groups/:id/join", signedIn, async(req,res)=>{
-    try { const {data:g,error:ge}=await supabase.from("shrek_groups").select("id,visibility").eq("id",req.params.id).maybeSingle();
-      if(ge) throw ge; if(!g) return res.status(404).json({error:"Group not found."});
-      const {error}=await supabase.from("shrek_group_members").upsert({group_id:g.id,user_id:req.socialUserId,status:g.visibility==="public"?"active":"pending"},{onConflict:"group_id,user_id"});
-      if(error) throw error; res.json({success:true,status:g.visibility==="public"?"active":"pending"}); }
-    catch(e){fail(res,e,"Could not join Group.");}
+    try {
+      const {data:g,error:ge}=await supabase.from("shrek_groups")
+        .select("id,visibility,owner_id").eq("id",req.params.id).maybeSingle();
+      if(ge) throw ge;
+      if(!g) return res.status(404).json({error:"Group not found."});
+      const {data:existing,error:me}=await supabase.from("shrek_group_members")
+        .select("status,role").eq("group_id",g.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(me) throw me;
+      if(existing) return res.json({success:true,status:existing.status,already_member:existing.status==="active"});
+      const status=g.visibility==="public"?"active":"pending";
+      const {error}=await supabase.from("shrek_group_members")
+        .insert({group_id:g.id,user_id:req.socialUserId,status,role:"member"});
+      if(error) {
+        if(error.code==="23505") return res.json({success:true,status,already_member:true});
+        throw error;
+      }
+      res.status(201).json({success:true,status,already_member:false});
+    } catch(e){fail(res,e,"Could not join Group.");}
+  });
+  app.delete("/api/social/groups/:id/membership", signedIn, async(req,res)=>{
+    try {
+      const {data:membership,error:me}=await supabase.from("shrek_group_members")
+        .select("role").eq("group_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(me) throw me;
+      if(!membership) return res.status(404).json({error:"You are not a member of this Group."});
+      if(membership.role==="owner") return res.status(409).json({error:"The Group owner cannot leave. Transfer ownership or delete the Group first."});
+      const {error}=await supabase.from("shrek_group_members").delete()
+        .eq("group_id",req.params.id).eq("user_id",req.socialUserId);
+      if(error) throw error;
+      res.json({success:true});
+    } catch(e){fail(res,e,"Could not leave Group.");}
   });
   app.get("/api/social/groups/:id/posts", signedIn, async(req,res)=>{
     try { const {data:m,error:me}=await supabase.from("shrek_group_members").select("status").eq("group_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
@@ -129,20 +174,32 @@ module.exports = function registerSocialExpansion(app, supabase) {
   });
   app.post("/api/social/polls", signedIn, async(req,res)=>{
     const question=clean(req.body?.question,240), options=Array.isArray(req.body?.options)?req.body.options.map(x=>clean(x,80)).filter(Boolean):[];
-    if(question.length<5||options.length<2||options.length>6) return res.status(400).json({error:"Polls need a question and 2–6 options."});
+    const uniqueOptions=new Set(options.map(option=>option.toLocaleLowerCase()));
+    if(question.length<5||options.length<2||options.length>6||uniqueOptions.size!==options.length) return res.status(400).json({error:"Polls need a question and 2–6 unique options."});
     try { const {data,error}=await supabase.from("shrek_polls").insert({author_id:req.socialUserId,question,options}).select().single();
       if(error) throw error; res.status(201).json({poll:data}); }
     catch(e){fail(res,e,"Could not create Poll.");}
   });
   app.post("/api/social/polls/:id/vote", signedIn, async(req,res)=>{
-    const option=Number(req.body?.option_index); if(!Number.isInteger(option)||option<0||option>5) return res.status(400).json({error:"Invalid poll option."});
-    try { const {data:p,error:pe}=await supabase.from("shrek_polls").select("options,closes_at").eq("id",req.params.id).maybeSingle();
-      if(pe) throw pe; if(!p) return res.status(404).json({error:"Poll not found."});
+    const option=Number(req.body?.option_index);
+    if(!Number.isInteger(option)||option<0||option>5) return res.status(400).json({error:"Invalid poll option."});
+    try {
+      const {data:p,error:pe}=await supabase.from("shrek_polls")
+        .select("options,closes_at").eq("id",req.params.id).maybeSingle();
+      if(pe) throw pe;
+      if(!p) return res.status(404).json({error:"Poll not found."});
       if(option>=p.options.length) return res.status(400).json({error:"That option does not exist."});
       if(p.closes_at&&new Date(p.closes_at)<new Date()) return res.status(409).json({error:"This Poll is closed."});
-      const {error}=await supabase.from("shrek_poll_votes").upsert({poll_id:req.params.id,user_id:req.socialUserId,option_index:option},{onConflict:"poll_id,user_id"});
-      if(error) throw error; res.json({success:true}); }
-    catch(e){fail(res,e,"Could not record vote.");}
+      const {data:existing,error:ve}=await supabase.from("shrek_poll_votes")
+        .select("option_index").eq("poll_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(ve) throw ve;
+      if(existing) return res.status(409).json({error:"You have already voted in this Poll."});
+      const {error}=await supabase.from("shrek_poll_votes")
+        .insert({poll_id:req.params.id,user_id:req.socialUserId,option_index:option});
+      if(error&&error.code==="23505") return res.status(409).json({error:"You have already voted in this Poll."});
+      if(error) throw error;
+      res.json({success:true});
+    } catch(e){fail(res,e,"Could not record vote.");}
   });
 
   // Events.
