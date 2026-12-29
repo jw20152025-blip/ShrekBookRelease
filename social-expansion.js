@@ -67,9 +67,23 @@ module.exports = function registerSocialExpansion(app, supabase) {
 
   // Groups: public groups can be joined immediately; private groups create a pending request.
   app.get("/api/social/groups", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_groups").select("id,owner_id,name,description,visibility,created_at").eq("visibility","public").order("created_at",{ascending:false}).limit(50);
-      if(error) throw error; res.json({groups:data||[]}); }
-    catch(e){fail(res,e,"Could not load Groups.");}
+    try {
+      const {data,error}=await supabase.from("shrek_groups")
+        .select("id,owner_id,name,description,visibility,created_at")
+        .eq("visibility","public").order("created_at",{ascending:false}).limit(50);
+      if(error) throw error;
+      const groups=data||[], ids=groups.map(group=>group.id);
+      const memberships=ids.length
+        ? await supabase.from("shrek_group_members").select("group_id,status,role")
+            .eq("user_id",req.socialUserId).in("group_id",ids)
+        : {data:[],error:null};
+      if(memberships.error) throw memberships.error;
+      const byGroup=new Map((memberships.data||[]).map(row=>[row.group_id,row]));
+      res.json({groups:groups.map(group=>{
+        const membership=byGroup.get(group.id);
+        return {...group,membership_status:membership?.status||null,membership_role:membership?.role||null};
+      })});
+    } catch(e){fail(res,e,"Could not load Groups.");}
   });
   app.post("/api/social/groups", signedIn, async(req,res)=>{
     const name=clean(req.body?.name,60), description=clean(req.body?.description,500), visibility=req.body?.visibility==="private"?"private":"public";
@@ -77,15 +91,46 @@ module.exports = function registerSocialExpansion(app, supabase) {
     try { const {data,error}=await supabase.from("shrek_groups").insert({owner_id:req.socialUserId,name,description,visibility}).select().single();
       if(error) throw error;
       const {error:me}=await supabase.from("shrek_group_members").insert({group_id:data.id,user_id:req.socialUserId,role:"owner",status:"active"});
-      if(me) throw me; res.status(201).json({group:data}); }
+      if(me) {
+        const rollback=await supabase.from("shrek_groups").delete().eq("id",data.id);
+        if(rollback.error) console.error("[SOCIAL EXPANSION] Group creation rollback failed:",rollback.error);
+        throw me;
+      }
+      res.status(201).json({group:data}); }
     catch(e){fail(res,e,"Could not create Group.");}
   });
   app.post("/api/social/groups/:id/join", signedIn, async(req,res)=>{
-    try { const {data:g,error:ge}=await supabase.from("shrek_groups").select("id,visibility").eq("id",req.params.id).maybeSingle();
-      if(ge) throw ge; if(!g) return res.status(404).json({error:"Group not found."});
-      const {error}=await supabase.from("shrek_group_members").upsert({group_id:g.id,user_id:req.socialUserId,status:g.visibility==="public"?"active":"pending"},{onConflict:"group_id,user_id"});
-      if(error) throw error; res.json({success:true,status:g.visibility==="public"?"active":"pending"}); }
-    catch(e){fail(res,e,"Could not join Group.");}
+    try {
+      const {data:g,error:ge}=await supabase.from("shrek_groups")
+        .select("id,visibility,owner_id").eq("id",req.params.id).maybeSingle();
+      if(ge) throw ge;
+      if(!g) return res.status(404).json({error:"Group not found."});
+      const {data:existing,error:me}=await supabase.from("shrek_group_members")
+        .select("status,role").eq("group_id",g.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(me) throw me;
+      if(existing) return res.json({success:true,status:existing.status,already_member:existing.status==="active"});
+      const status=g.visibility==="public"?"active":"pending";
+      const {error}=await supabase.from("shrek_group_members")
+        .insert({group_id:g.id,user_id:req.socialUserId,status,role:"member"});
+      if(error) {
+        if(error.code==="23505") return res.json({success:true,status,already_member:true});
+        throw error;
+      }
+      res.status(201).json({success:true,status,already_member:false});
+    } catch(e){fail(res,e,"Could not join Group.");}
+  });
+  app.delete("/api/social/groups/:id/membership", signedIn, async(req,res)=>{
+    try {
+      const {data:membership,error:me}=await supabase.from("shrek_group_members")
+        .select("role").eq("group_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(me) throw me;
+      if(!membership) return res.status(404).json({error:"You are not a member of this Group."});
+      if(membership.role==="owner") return res.status(409).json({error:"The Group owner cannot leave. Transfer ownership or delete the Group first."});
+      const {error}=await supabase.from("shrek_group_members").delete()
+        .eq("group_id",req.params.id).eq("user_id",req.socialUserId);
+      if(error) throw error;
+      res.json({success:true});
+    } catch(e){fail(res,e,"Could not leave Group.");}
   });
   app.get("/api/social/groups/:id/posts", signedIn, async(req,res)=>{
     try { const {data:m,error:me}=await supabase.from("shrek_group_members").select("status").eq("group_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
@@ -105,33 +150,77 @@ module.exports = function registerSocialExpansion(app, supabase) {
 
   // Polls and one-vote-per-user.
   app.get("/api/social/polls", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_polls").select("*").order("created_at",{ascending:false}).limit(50);
-      if(error) throw error; res.json({polls:data||[]}); }
-    catch(e){fail(res,e,"Could not load Polls.");}
+    try {
+      const {data,error}=await supabase.from("shrek_polls").select("*").order("created_at",{ascending:false}).limit(50);
+      if(error) throw error;
+      const polls=data||[];
+      const ids=polls.map(p=>p.id);
+      const voteResult=ids.length
+        ? await supabase.from("shrek_poll_votes").select("poll_id,user_id,option_index").in("poll_id",ids)
+        : {data:[],error:null};
+      if(voteResult.error) throw voteResult.error;
+      const votesByPoll=new Map();
+      for(const vote of voteResult.data||[]){
+        if(!votesByPoll.has(vote.poll_id)) votesByPoll.set(vote.poll_id,{counts:[],my_vote:null});
+        const stats=votesByPoll.get(vote.poll_id);
+        stats.counts[vote.option_index]=(stats.counts[vote.option_index]||0)+1;
+        if(vote.user_id===req.socialUserId) stats.my_vote=vote.option_index;
+      }
+      res.json({polls:polls.map(p=>{
+        const stats=votesByPoll.get(p.id)||{counts:[],my_vote:null};
+        return {...p,vote_counts:(p.options||[]).map((_,i)=>stats.counts[i]||0),my_vote:stats.my_vote};
+      })});
+    } catch(e){fail(res,e,"Could not load Polls.");}
   });
   app.post("/api/social/polls", signedIn, async(req,res)=>{
     const question=clean(req.body?.question,240), options=Array.isArray(req.body?.options)?req.body.options.map(x=>clean(x,80)).filter(Boolean):[];
-    if(question.length<5||options.length<2||options.length>6) return res.status(400).json({error:"Polls need a question and 2–6 options."});
+    const uniqueOptions=new Set(options.map(option=>option.toLocaleLowerCase()));
+    if(question.length<5||options.length<2||options.length>6||uniqueOptions.size!==options.length) return res.status(400).json({error:"Polls need a question and 2–6 unique options."});
     try { const {data,error}=await supabase.from("shrek_polls").insert({author_id:req.socialUserId,question,options}).select().single();
       if(error) throw error; res.status(201).json({poll:data}); }
     catch(e){fail(res,e,"Could not create Poll.");}
   });
   app.post("/api/social/polls/:id/vote", signedIn, async(req,res)=>{
-    const option=Number(req.body?.option_index); if(!Number.isInteger(option)||option<0||option>5) return res.status(400).json({error:"Invalid poll option."});
-    try { const {data:p,error:pe}=await supabase.from("shrek_polls").select("options,closes_at").eq("id",req.params.id).maybeSingle();
-      if(pe) throw pe; if(!p) return res.status(404).json({error:"Poll not found."});
+    const option=Number(req.body?.option_index);
+    if(!Number.isInteger(option)||option<0||option>5) return res.status(400).json({error:"Invalid poll option."});
+    try {
+      const {data:p,error:pe}=await supabase.from("shrek_polls")
+        .select("options,closes_at").eq("id",req.params.id).maybeSingle();
+      if(pe) throw pe;
+      if(!p) return res.status(404).json({error:"Poll not found."});
       if(option>=p.options.length) return res.status(400).json({error:"That option does not exist."});
       if(p.closes_at&&new Date(p.closes_at)<new Date()) return res.status(409).json({error:"This Poll is closed."});
-      const {error}=await supabase.from("shrek_poll_votes").upsert({poll_id:req.params.id,user_id:req.socialUserId,option_index:option},{onConflict:"poll_id,user_id"});
-      if(error) throw error; res.json({success:true}); }
-    catch(e){fail(res,e,"Could not record vote.");}
+      const {data:existing,error:ve}=await supabase.from("shrek_poll_votes")
+        .select("option_index").eq("poll_id",req.params.id).eq("user_id",req.socialUserId).maybeSingle();
+      if(ve) throw ve;
+      if(existing) return res.status(409).json({error:"You have already voted in this Poll."});
+      const {error}=await supabase.from("shrek_poll_votes")
+        .insert({poll_id:req.params.id,user_id:req.socialUserId,option_index:option});
+      if(error&&error.code==="23505") return res.status(409).json({error:"You have already voted in this Poll."});
+      if(error) throw error;
+      res.json({success:true});
+    } catch(e){fail(res,e,"Could not record vote.");}
   });
 
   // Events.
   app.get("/api/social/events", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_events").select("*").eq("visibility","public").gte("starts_at",new Date(Date.now()-86400000).toISOString()).order("starts_at").limit(100);
-      if(error) throw error; res.json({events:data||[]}); }
-    catch(e){fail(res,e,"Could not load Events.");}
+    try {
+      const {data,error}=await supabase.from("shrek_events").select("*").eq("visibility","public").gte("starts_at",new Date(Date.now()-86400000).toISOString()).order("starts_at").limit(100);
+      if(error) throw error;
+      const events=data||[], ids=events.map(event=>event.id);
+      const rsvps=ids.length
+        ? await supabase.from("shrek_event_rsvps").select("event_id,user_id,response").in("event_id",ids)
+        : {data:[],error:null};
+      if(rsvps.error) throw rsvps.error;
+      const stats=new Map();
+      for(const row of rsvps.data||[]){
+        if(!stats.has(row.event_id)) stats.set(row.event_id,{going:0,interested:0,not_going:0,my_response:null});
+        const item=stats.get(row.event_id);
+        item[row.response]=(item[row.response]||0)+1;
+        if(row.user_id===req.socialUserId) item.my_response=row.response;
+      }
+      res.json({events:events.map(event=>({...event,rsvp_stats:stats.get(event.id)||{going:0,interested:0,not_going:0,my_response:null}}))});
+    } catch(e){fail(res,e,"Could not load Events.");}
   });
   app.post("/api/social/events", signedIn, async(req,res)=>{
     const title=clean(req.body?.title,100), starts_at=req.body?.starts_at;
@@ -245,11 +334,17 @@ module.exports = function registerSocialExpansion(app, supabase) {
     catch(e){fail(res,e,"Could not save profile settings.");}
   });
   app.get("/api/social/trending", signedIn, async(req,res)=>{
-    try { const {data,error}=await supabase.from("shrek_post_hashtags").select("tag").order("created_at",{ascending:false}).limit(500);
-      if(error) throw error; const counts={}; for(const row of data||[]) counts[row.tag]=(counts[row.tag]||0)+1;
-      const trending=Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,20).map(([tag,count])=>({tag,count}));
-      res.json({hashtags:trending}); }
-    catch(e){fail(res,e,"Could not load trending hashtags.");}
+    try {
+      const {data,error}=await supabase.from("posts").select("content,created_at").order("created_at",{ascending:false}).limit(1000);
+      if(error) throw error;
+      const counts=new Map();
+      for(const post of data||[]){
+        const tags=(post.content||"").match(/#[\p{L}\p{N}_]{1,40}/gu)||[];
+        for(const raw of tags){const tag=raw.slice(1).toLowerCase();counts.set(tag,(counts.get(tag)||0)+1);}
+      }
+      const hashtags=[...counts.entries()].sort((a,b)=>b[1]-a[1]).slice(0,20).map(([tag,count])=>({tag,count}));
+      res.json({hashtags});
+    } catch(e){fail(res,e,"Could not load trending hashtags.");}
   });
   app.post("/api/social/hashtags/index/:postId", signedIn, async(req,res)=>{
     const postId=clean(req.params.postId,80); if(!/^[0-9a-f-]{36}$/i.test(postId)) return res.status(400).json({error:"Invalid post."});
@@ -325,13 +420,19 @@ module.exports = function registerSocialExpansion(app, supabase) {
   });
   app.get("/api/social/hashtags/:tag/posts", signedIn, async(req,res)=>{
     const tag=clean(req.params.tag,40).toLowerCase().replace(/^#/,"");
-    if(!/^[\\p{L}\\p{N}_]{1,40}$/u.test(tag)) return res.status(400).json({error:"Invalid hashtag."});
+    if(!/^[\p{L}\p{N}_]{1,40}$/u.test(tag)) return res.status(400).json({error:"Invalid hashtag."});
     try {
-      const {data:matches,error:me}=await supabase.from("shrek_post_hashtags").select("post_id").eq("tag",tag).order("created_at",{ascending:false}).limit(50);
-      if(me) throw me;
-      const ids=(matches||[]).map(x=>x.post_id); if(!ids.length) return res.json({tag,posts:[]});
-      const {data,error}=await supabase.from("posts").select("id,user_id,content,image_url,created_at").in("id",ids).order("created_at",{ascending:false});
-      if(error) throw error; res.json({tag,posts:data||[]});
+      const {data,error}=await supabase.from("posts").select("id,user_id,content,image_url,created_at").order("created_at",{ascending:false}).limit(1000);
+      if(error) throw error;
+      const needle=new RegExp("(^|[^\\p{L}\\p{N}_])#"+tag+"(?![\\p{L}\\p{N}_])","iu");
+      const matches=(data||[]).filter(post=>needle.test(post.content||"")).slice(0,50);
+      const ids=[...new Set(matches.map(post=>post.user_id))];
+      const profileResult=ids.length
+        ? await supabase.from("profiles").select("id,username,display_name,avatar").in("id",ids)
+        : {data:[],error:null};
+      if(profileResult.error) throw profileResult.error;
+      const profiles=new Map((profileResult.data||[]).map(profile=>[profile.id,profile]));
+      res.json({tag,posts:matches.map(post=>({...post,...(profiles.get(post.user_id)||{})}))});
     } catch(e){fail(res,e,"Could not load hashtag posts.");}
   });
 
