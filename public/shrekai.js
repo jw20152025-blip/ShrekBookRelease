@@ -1,6 +1,6 @@
 // ============================================================
 // SHREKAI CLIENT
-// Real ShrekAI ONNX model + Supabase persistence API
+// Hosted ShrekBook AI Model 0.1 + Supabase persistence API
 // ============================================================
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -8,15 +8,6 @@ document.addEventListener("DOMContentLoaded", () => {
     // ========================================================
     // CONFIG
     // ========================================================
-
-    const RUNTIME_URL =
-        "/ShrekAI/web_model/shrekai_web.js";
-
-    const MODEL_URL =
-        "/ShrekAI/web_model/shrekai.onnx";
-
-    const TOKENIZER_URL =
-        "/ShrekAI/web_model/tokenizer.json";
 
 
     const SYSTEM_PROMPT = `
@@ -82,16 +73,20 @@ Use it only when it is relevant:
             "shrekai-character-count"
         );
 
+    const modelSelector = document.getElementById("shrekai-model-select");
+    const modelNote = document.getElementById("shrekai-model-note");
+
 
     // ========================================================
     // STATE
     // ========================================================
 
-    let shrekAI = null;
-
     let modelReady = false;
-
-    let sending = false;
+    let preferredModel = localStorage.getItem("shrekai-model") === "development" ? "development" : "stable";
+    let selectedModel = "stable";
+    let pendingGenerations = 0;
+    let generationQueue = Promise.resolve();
+    let generationHistory = [];
 
     let messages = [];
 
@@ -136,9 +131,7 @@ Use it only when it is relevant:
 
     function updateComposerState() {
 
-        const enabled =
-            modelReady &&
-            !sending;
+        const enabled = modelReady;
 
 
         if (inputElement) {
@@ -166,7 +159,7 @@ Use it only when it is relevant:
 
 
         characterCount.textContent =
-            `${inputElement.value.length} / 4000`;
+            `${inputElement.value.length} characters`;
     }
 
 
@@ -446,94 +439,6 @@ Use it only when it is relevant:
 
 
     // ========================================================
-    // LOAD SHREKAI WEB RUNTIME
-    // ========================================================
-
-    async function ensureShrekAIWebRuntime() {
-
-        console.log(
-            "[ShrekAI][Runtime] Checking ShrekAIWeb..."
-        );
-
-
-        if (
-            typeof window.ShrekAIWeb === "function"
-        ) {
-
-            console.log(
-                "[ShrekAI][Runtime] Runtime already loaded."
-            );
-
-            return;
-        }
-
-
-        const oldScripts =
-            document.querySelectorAll(
-                'script[src*="/ShrekAI/web_model/shrekai_web.js"]'
-            );
-
-
-        for (const script of oldScripts) {
-            script.remove();
-        }
-
-
-        await new Promise(
-            (resolve, reject) => {
-
-                const script =
-                    document.createElement("script");
-
-
-                script.src =
-                    RUNTIME_URL;
-
-
-                script.onload = () => {
-
-                    console.log(
-                        "[ShrekAI][Runtime] Runtime script loaded."
-                    );
-
-                    resolve();
-                };
-
-
-                script.onerror = () => {
-
-                    reject(
-                        new Error(
-                            `Failed to load ShrekAI runtime: ${RUNTIME_URL}`
-                        )
-                    );
-                };
-
-
-                document.head.appendChild(
-                    script
-                );
-            }
-        );
-
-
-        if (
-            typeof window.ShrekAIWeb !== "function"
-        ) {
-
-            throw new Error(
-                "shrekai_web.js loaded but did not export window.ShrekAIWeb."
-            );
-        }
-
-
-        console.log(
-            "[ShrekAI][Runtime] ShrekAIWeb available."
-        );
-    }
-
-
-    // ========================================================
     // LOAD MEMORIES
     // ========================================================
 
@@ -661,6 +566,7 @@ Use it only when it is relevant:
                         })
                     );
 
+            generationHistory = messages.slice();
 
             clearMessagesUI();
 
@@ -695,6 +601,7 @@ Use it only when it is relevant:
             conversationId = null;
 
             messages = [];
+            generationHistory = [];
 
             clearMessagesUI();
         }
@@ -763,51 +670,33 @@ Use it only when it is relevant:
     // GENERATE
     // ========================================================
 
-    async function generateResponse() {
-
-        if (!shrekAI) {
-
-            throw new Error(
-                "ShrekAI model is not loaded."
-            );
-        }
-
+    async function generateResponse(history = generationHistory) {
 
         const modelMessages = [
-
             {
                 role: "system",
-
-                content:
-                    buildSystemPrompt()
+                content: buildSystemPrompt()
             },
-
-            ...messages
+            ...history
         ];
 
-
-        const response =
-            await shrekAI.generate(
-                modelMessages,
-                {
-                    maxNewTokens: 180,
-
-                    temperature: 0.8,
-
-                    topP: 0.92,
-
-                    repetitionPenalty: 1.05
-                }
-            );
-
+        const data = await api(
+            "/api/shrekai/generate",
+            {
+                method: "POST",
+                body: JSON.stringify({
+                    messages: modelMessages,
+                    model: selectedModel
+                })
+            }
+        );
 
         return (
-            typeof response === "string"
-                ? response.trim()
+            typeof data.response === "string"
+                ? data.response.trim()
                 : ""
         );
     }
-
 
     // ========================================================
     // SEND MESSAGE
@@ -815,131 +704,79 @@ Use it only when it is relevant:
 
     async function sendMessage() {
 
-        if (sending) {
-            return;
-        }
-
-
         if (!modelReady) {
-
             setStatus(
                 "ShrekAI is still loading...",
                 "loading"
             );
-
             return;
         }
 
+        const text = inputElement.value.trim();
+        if (!text) return;
 
-        const text =
-            inputElement.value.trim();
-
-
-        if (!text) {
-            return;
-        }
-
-
-        sending = true;
-
-        updateComposerState();
-
-
-        addMessageToUI(
-            "user",
-            text,
-            true
-        );
-
+        // Show every submitted message immediately. Generation jobs are queued
+        // locally in order, so users can keep sending while the GPU is busy.
+        addMessageToUI("user", text, false);
 
         inputElement.value = "";
-
         updateCharacterCount();
-
         resizeInput();
 
+        pendingGenerations += 1;
+        updateComposerState();
 
-        showThinking();
+        generationQueue = generationQueue.then(async () => {
+            const queuedUser = { role: "user", content: text };
+            messages.push(queuedUser);
+            generationHistory.push(queuedUser);
 
-
-        try {
-
+            showThinking();
             setStatus(
-                "ShrekAI is thinking...",
+                pendingGenerations > 1
+                    ? `ShrekAI is working through ${pendingGenerations} messages...`
+                    : "ShrekAI is thinking...",
                 "loading"
             );
 
+            try {
+                const response = await generateResponse(generationHistory);
+                if (!response) {
+                    throw new Error("ShrekAI returned an empty response.");
+                }
 
-            const response =
-                await generateResponse();
+                addMessageToUI("assistant", response, true);
+                generationHistory.push({
+                    role: "assistant",
+                    content: response
+                });
 
-
-            removeThinking();
-
-
-            if (!response) {
-
-                throw new Error(
-                    "ShrekAI returned an empty response."
+                await saveConversation();
+            } catch (error) {
+                console.error("[ShrekAI] Generation failed:", error);
+                addMessageToUI(
+                    "assistant",
+                    "ShrekAI ran into an error: " +
+                    (error?.message || "Unknown error"),
+                    false
                 );
+            } finally {
+                removeThinking();
+                pendingGenerations = Math.max(0, pendingGenerations - 1);
+                updateComposerState();
+
+                if (pendingGenerations === 0) {
+                    setStatus("ShrekAI is online", "online");
+                } else {
+                    setStatus(
+                        `ShrekAI has ${pendingGenerations} queued message(s)...`,
+                        "loading"
+                    );
+                }
+
+                if (modelReady) inputElement.focus();
             }
-
-
-            addMessageToUI(
-                "assistant",
-                response,
-                true
-            );
-
-
-            await saveConversation();
-
-
-            setStatus(
-                "ShrekAI is online",
-                "online"
-            );
-
-
-        } catch (error) {
-
-            console.error(
-                "[ShrekAI] Generation failed:",
-                error
-            );
-
-
-            removeThinking();
-
-
-            addMessageToUI(
-                "assistant",
-                "ShrekAI ran into an error: " +
-                (
-                    error?.message ||
-                    "Unknown error"
-                ),
-                false
-            );
-
-
-            setStatus(
-                "ShrekAI error",
-                "error"
-            );
-
-
-        } finally {
-
-            sending = false;
-
-            updateComposerState();
-
-
-            if (modelReady) {
-                inputElement.focus();
-            }
-        }
+        });
     }
 
 
@@ -949,7 +786,7 @@ Use it only when it is relevant:
 
     async function clearChat() {
 
-        if (sending) {
+        if (pendingGenerations > 0) {
             return;
         }
 
@@ -961,6 +798,7 @@ Use it only when it is relevant:
         conversationId = null;
 
         messages = [];
+        generationHistory = [];
 
 
         clearMessagesUI();
@@ -1086,293 +924,119 @@ Use it only when it is relevant:
     // MODEL LOADING
     // ========================================================
 
+    function refreshModelOptions(status) {
+        if (!modelSelector) return;
+        const availableModels = Array.isArray(status?.models) ? status.models : [
+            { id: "stable", label: "Model 0.1 (stable)", available: true },
+            { id: "development", label: "Latest development (not published yet)", available: false }
+        ];
+        modelSelector.replaceChildren();
+        for (const model of availableModels) {
+            const option = document.createElement("option");
+            option.value = model.id;
+            option.disabled = !model.available;
+            const step = Number(model.step || 0);
+            option.textContent = model.id === "development" && model.available
+                ? `${model.label} - step ${step.toLocaleString()}`
+                : model.label;
+            modelSelector.appendChild(option);
+        }
+        selectedModel = availableModels.some(item => item.id === preferredModel && item.available)
+            ? preferredModel
+            : "stable";
+        modelSelector.value = selectedModel;
+        modelSelector.disabled = false;
+        const active = availableModels.find(item => item.id === selectedModel);
+        if (modelNote && active) {
+            modelNote.textContent = selectedModel === "development"
+                ? `Latest development - step ${Number(active.step || 0).toLocaleString()} - updates as training publishes checkpoints`
+                : "Hosted server inference - Stable checkpoint";
+        }
+    }
+
+    async function refreshModelStatus() {
+        try {
+            const status = await api("/api/shrekai/status");
+            if (status?.ready) refreshModelOptions(status);
+        } catch (error) {
+            console.warn("[ShrekAI] Could not refresh model versions:", error?.message || error);
+        }
+    }
+
     async function loadModel() {
 
-        console.group(
-            "[ShrekAI] MODEL LOAD"
-        );
-
+        console.group("[ShrekAI] HOSTED MODEL CONNECTION");
 
         try {
 
             modelReady = false;
-
             updateComposerState();
 
-
             setStatus(
-                "Loading ShrekAI...",
+                "Connecting to hosted ShrekAI...",
                 "loading"
             );
 
+            const status = await api("/api/shrekai/status");
 
-            console.log(
-                "[ShrekAI] Browser:",
-                navigator.userAgent
-            );
-
-
-            console.log(
-                "[ShrekAI] WebGPU:",
-                "gpu" in navigator
-            );
-
-
-            console.log(
-                "[ShrekAI] ONNX Runtime:",
-                typeof window.ort
-            );
-
-
-            // ====================================================
-            // RUNTIME
-            // ====================================================
-
-            await ensureShrekAIWebRuntime();
-
-
-            if (
-                typeof window.ShrekAIWeb !== "function"
-            ) {
-
+            if (!status || !status.ready) {
                 throw new Error(
-                    "ShrekAIWeb runtime is unavailable."
+                    "The hosted ShrekBook AI Model 0.1 service is not configured yet."
                 );
             }
-
-
-            // ====================================================
-            // MODEL CHECK
-            // ====================================================
-
-            const modelCheck =
-                await fetch(
-                    MODEL_URL,
-                    {
-                        method: "HEAD",
-                        credentials: "same-origin"
-                    }
-                );
-
-
-            console.log(
-                "[ShrekAI] Model HTTP:",
-                modelCheck.status
-            );
-
-
-            console.log(
-                "[ShrekAI] Model type:",
-                modelCheck.headers.get(
-                    "content-type"
-                )
-            );
-
-
-            console.log(
-                "[ShrekAI] Model size:",
-                modelCheck.headers.get(
-                    "content-length"
-                )
-            );
-
-
-            if (!modelCheck.ok) {
-
-                throw new Error(
-                    `ONNX model could not be reached. HTTP ${modelCheck.status}`
-                );
-            }
-
-
-            // ====================================================
-            // TOKENIZER CHECK
-            // ====================================================
-
-            const tokenizerCheck =
-                await fetch(
-                    TOKENIZER_URL,
-                    {
-                        method: "HEAD",
-                        credentials: "same-origin"
-                    }
-                );
-
-
-            console.log(
-                "[ShrekAI] Tokenizer HTTP:",
-                tokenizerCheck.status
-            );
-
-
-            console.log(
-                "[ShrekAI] Tokenizer size:",
-                tokenizerCheck.headers.get(
-                    "content-length"
-                )
-            );
-
-
-            if (!tokenizerCheck.ok) {
-
-                throw new Error(
-                    `Tokenizer could not be reached. HTTP ${tokenizerCheck.status}`
-                );
-            }
-
-
-            // ====================================================
-            // INSTANCE
-            // ====================================================
-
-            shrekAI =
-                new window.ShrekAIWeb({
-
-                    modelUrl:
-                        MODEL_URL,
-
-                    tokenizerUrl:
-                        TOKENIZER_URL
-                });
-
-
-            if (!shrekAI) {
-
-                throw new Error(
-                    "ShrekAIWeb constructor returned nothing."
-                );
-            }
-
-
-            if (
-                typeof shrekAI.load !== "function"
-            ) {
-
-                throw new Error(
-                    "ShrekAIWeb.load() is missing."
-                );
-            }
-
-
-            if (
-                typeof shrekAI.generate !== "function"
-            ) {
-
-                throw new Error(
-                    "ShrekAIWeb.generate() is missing."
-                );
-            }
-
-
-            console.log(
-                "[ShrekAI] Loading ONNX model..."
-            );
-
-
-            const start =
-                performance.now();
-
-
-            await shrekAI.load();
-
-
-            const elapsed =
-                Math.round(
-                    performance.now() - start
-                );
-
-
-            console.log(
-                `[ShrekAI] Model loaded in ${elapsed} ms`
-            );
-
-
-            // ====================================================
-            // SUCCESS
-            // ====================================================
 
             modelReady = true;
-
             updateComposerState();
 
-
             setStatus(
-                "ShrekAI is online",
+                "ShrekBook AI Model 0.1 is online",
                 "online"
             );
 
-
-            console.log(
-                "[ShrekAI] MODEL READY."
-            );
-
+            console.log("[ShrekAI] Hosted inference endpoint is configured.");
+            window.setInterval(refreshModelStatus, 60000);
 
             if (inputElement) {
                 inputElement.focus();
             }
 
-
         } catch (error) {
 
             modelReady = false;
-
             updateComposerState();
 
-
             console.error(
-                "[ShrekAI] MODEL LOAD FAILED:",
+                "[ShrekAI] HOSTED MODEL CONNECTION FAILED:",
                 error
             );
 
-
             setStatus(
-                "ShrekAI failed to load",
+                "Hosted ShrekAI unavailable",
                 "error"
             );
 
-
             removeEmptyState();
-
 
             if (messagesElement) {
 
-                const wrapper =
-                    document.createElement("div");
+                const wrapper = document.createElement("div");
+                wrapper.className = "shrekai-message assistant";
 
-
-                wrapper.className =
-                    "shrekai-message assistant";
-
-
-                const bubble =
-                    document.createElement("div");
-
-
-                bubble.className =
-                    "shrekai-message-bubble";
-
-
+                const bubble = document.createElement("div");
+                bubble.className = "shrekai-message-bubble";
                 bubble.textContent =
-                    "ShrekAI could not load. Check the browser console for the exact error.";
+                    error?.message ||
+                    "ShrekBook AI Model 0.1 is not available right now.";
 
-
-                wrapper.appendChild(
-                    bubble
-                );
-
-
-                messagesElement.appendChild(
-                    wrapper
-                );
+                wrapper.appendChild(bubble);
+                messagesElement.appendChild(wrapper);
             }
-
 
         } finally {
 
             console.groupEnd();
         }
     }
-
 
     // ========================================================
     // EVENT HANDLERS
@@ -1394,6 +1058,15 @@ Use it only when it is relevant:
             clearChat
         );
     }
+        if (modelSelector) {
+            modelSelector.addEventListener("change", () => {
+                selectedModel = modelSelector.value === "development" ? "development" : "stable";
+                preferredModel = selectedModel;
+                localStorage.setItem("shrekai-model", preferredModel);
+                refreshModelStatus();
+            });
+        }
+
 
 
     if (inputElement) {

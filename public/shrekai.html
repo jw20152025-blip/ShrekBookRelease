@@ -294,6 +294,13 @@
             color: var(--ai-muted);
             font-size: 12px;
         }
+        .shrekai-model-picker { display: flex; align-items: center; gap: 9px; min-width: 0; margin-left: auto; }
+        .shrekai-model-picker label { color: var(--ai-muted); font-size: 12px; font-weight: 700; }
+        .shrekai-model-picker select { max-width: min(290px, 52vw); padding: 8px 11px; border: 1px solid var(--ai-border); border-radius: 10px; background: var(--ai-card); color: var(--ai-text); font: inherit; font-size: 12px; }
+        .shrekai-model-picker select:disabled { opacity: .65; cursor: wait; }
+        html[data-theme="dark"] .shrekai-model-picker select { background: #171b17; border-color: #303730; color: #eee; }
+        @media (max-width: 650px) { .shrekai-toolbar { flex-wrap: wrap; align-items: flex-start; } .shrekai-model-picker { order: 3; width: 100%; margin-left: 0; } .shrekai-model-picker select { max-width: none; flex: 1; } }
+
 
 
         /* =========================================================
@@ -1153,9 +1160,15 @@
             </div>
 
 
-            <span class="shrekai-toolbar-hint">
-                Local browser inference
-            </span>
+            <div class="shrekai-model-picker">
+                <label for="shrekai-model-select">Model</label>
+                <select id="shrekai-model-select" disabled>
+                    <option value="stable">Model 0.1 (stable)</option>
+                    <option value="development" disabled>Latest development (not published yet)</option>
+                </select>
+            </div>
+
+            <span class="shrekai-toolbar-hint" id="shrekai-model-note">Hosted server inference ? Stable checkpoint</span>
 
         </div>
 
@@ -1179,8 +1192,8 @@
                 </h2>
 
                 <p>
-                    Loading the real ShrekAI model in your browser.
-                    Once it's ready, you can start chatting.
+                    Connecting to ShrekBook AI Model 0.1 on the server.
+                    Your browser will not download the model weights.
                 </p>
 
             </div>
@@ -1199,7 +1212,6 @@
                 <textarea
                     id="shrekai-input"
                     placeholder="Talk to ShrekAI..."
-                    maxlength="4000"
                     rows="1"
                     disabled
                 ></textarea>
@@ -1208,7 +1220,7 @@
                     id="shrekai-character-count"
                     class="shrekai-character-count"
                 >
-                    0 / 4000
+                    0 characters
                 </span>
 
             </div>
@@ -1252,14 +1264,6 @@
 
 
 <script src="/themes.js"></script>
-
-<!-- ONNX Runtime -->
-<script
-    src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"
-></script>
-
-<!-- Real ShrekAI browser runtime -->
-<script src="/ShrekAI/web_model/shrekai_web.js"></script>
 
 <!-- ShrekAI page controller -->
 <script src="/shrekai.js"></script>

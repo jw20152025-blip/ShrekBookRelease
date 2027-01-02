@@ -34,6 +34,11 @@ const hf = new InferenceClient(
 );
 const app = express();
 
+const {
+    getShrekAIInferenceStatus,
+    handleShrekAIGenerate
+} = require("./shrekai-inference");
+
 
 app.use(express.json({ limit: "28mb" }));
 app.use(express.urlencoded({ extended: true }));
@@ -12760,6 +12765,24 @@ async function requireShrekAIUser(req, res, next) {
 
 
 
+
+
+app.get(
+    "/api/shrekai/status",
+    async (req, res) => {
+        try {
+            return res.json(await getShrekAIInferenceStatus());
+        } catch (error) {
+            console.error("[ShrekAI] Model status lookup failed:", error?.message || error);
+            return res.status(503).json({ ready: false, error: "ShrekAI model status is temporarily unavailable." });
+        }
+    }
+);
+
+app.post(
+    "/api/shrekai/generate",
+    handleShrekAIGenerate
+);
 
 
 app.post(
