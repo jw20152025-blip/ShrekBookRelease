@@ -985,6 +985,8 @@ Use it only when it is relevant:
                 );
             }
 
+            refreshModelOptions(status);
+
             modelReady = true;
             updateComposerState();
 
